@@ -199,6 +199,8 @@ func (gc *GMClient) armReactivate(log zerolog.Logger, gen uint64, delay time.Dur
 		log.Warn().
 			Int("attempts", attempt).
 			Msg("Bridge session was taken over too often in a row, not reactivating automatically until set-active is used")
+		// FillBridgeState reports bad credentials once given up; tell Matrix and the phone now.
+		gc.sendConnectedIfChanged()
 	case reactivateStopped:
 		log.Debug().Msg("Client was disconnected, not reactivating")
 	case reactivateScheduled:
