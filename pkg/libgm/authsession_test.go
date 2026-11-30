@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -173,7 +174,7 @@ func TestLongPollAlternating401AndSignInPageGivesUp(t *testing.T) {
 	cli, rec := newTestGoogleClient(t, fake)
 
 	done := make(chan bool, 1)
-	go func() { done <- cli.doLongPoll(context.Background(), true, false, nil) }()
+	go func() { done <- cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil) }()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
@@ -195,7 +196,7 @@ func TestLongPollBacksOffOnMalformedStream(t *testing.T) {
 	})
 	cli, rec := newTestGoogleClient(t, fake)
 
-	go cli.doLongPoll(context.Background(), true, false, nil)
+	go cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil)
 	time.Sleep(200 * time.Millisecond)
 	cli.closeLongPolling()
 	// Backoff of 40, 60, 80ms...: a handful of polls, not thousands.
@@ -222,7 +223,7 @@ func TestLongPollExhausted403IsTyped(t *testing.T) {
 	})
 	cli, rec := newTestGoogleClient(t, fake)
 
-	cli.doLongPoll(context.Background(), true, false, nil)
+	cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil)
 	fatal := assertExhausted(t, rec)
 	var httpErr events.HTTPError
 	if !errors.As(fatal.Error, &httpErr) || httpErr.Resp.StatusCode != http.StatusForbidden {
@@ -309,4 +310,52 @@ func assertExhausted(t *testing.T, rec *eventRecorder) *events.ListenFatalError 
 		t.Errorf("fatal error %v doesn't wrap ErrAuthRecoveryExhausted", fatal.Error)
 	}
 	return fatal
+}
+
+// A recovery that was queued behind another one when the client was disconnected must not run afterwards:
+// it would install a token (or cookies) into the session that comes next.
+func TestQueuedRecoveryDoesNotRunAfterDisconnect(t *testing.T) {
+	fake := newFakeGoogle(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fake.handle(util.RegisterRefreshURL, func(req *http.Request, n int) *http.Response {
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		return refreshOK(t, "token-"+strconv.Itoa(n))(req, n)
+	})
+	fake.handle(util.ConfigURL, configWithEmail(t, "user@example.com"))
+	cli, _ := newTestGoogleClient(t, fake)
+
+	first := make(chan authRefreshResult, 1)
+	go func() { first <- cli.refreshAfterAuthRejection(context.Background()) }()
+	<-started
+	queued := make(chan authRefreshResult, 1)
+	go func() { queued <- cli.refreshAfterAuthRejection(context.Background()) }()
+	// Let the second recovery read the session and wait for the first one.
+	time.Sleep(20 * time.Millisecond)
+	cli.Disconnect()
+	// The next session starts with fresh credentials.
+	cli.AuthData.lock.Lock()
+	cli.AuthData.TachyonAuthToken = []byte("next-session-token")
+	cli.AuthData.lock.Unlock()
+	cli.authFailures.resetSession(false)
+	close(release)
+
+	if res := <-first; !res.stale {
+		t.Errorf("recovery in flight during disconnect returned %+v, want stale", res)
+	}
+	if res := <-queued; !res.stale {
+		t.Errorf("queued recovery returned %+v, want stale", res)
+	}
+	if got := fake.count(util.RegisterRefreshURL); got != 1 {
+		t.Errorf("token refreshed %d times, want only the one in flight", got)
+	}
+	if got := string(cli.AuthData.tachyonToken()); got != "next-session-token" {
+		t.Errorf("token %q replaced the next session's", got)
+	}
+	if got := fake.count(util.ConfigURL); got != 0 {
+		t.Errorf("config probed %d times after disconnect", got)
+	}
 }

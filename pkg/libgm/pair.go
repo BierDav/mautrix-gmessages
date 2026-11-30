@@ -21,7 +21,8 @@ func (c *Client) StartLogin(ctx context.Context) (string, error) {
 		return "", err
 	}
 	c.updateTachyonAuthToken(c.sessionGen.Load(), registered.GetAuthKeyData())
-	go c.doLongPoll(ctx, false, false, nil)
+	listener := c.newListener()
+	go c.doLongPoll(ctx, listener, false, false, nil)
 	qr, err := c.GenerateQRCodeData(registered.GetPairingKey())
 	if err != nil {
 		return "", fmt.Errorf("failed to generate QR code: %w", err)
@@ -75,7 +76,7 @@ func (c *Client) completePairing(data *gmproto.PairedData) {
 			// the phone won't recognize the session the bridge will get unpaired.
 			time.Sleep(2 * time.Second)
 
-			err := c.Reconnect(context.TODO())
+			err := c.connectAfterPairing(gen)
 			if err != nil {
 				c.Logger.Err(err).Msg("Failed to reconnect after pair success")
 			}
