@@ -310,16 +310,11 @@ func (dp *dittoPinger) recoveryLoop(reset *resetter) {
 			return
 		case <-dp.stop:
 			return
-		case <-dp.ctx.Done():
-			return
 		}
 		// The connection may have been torn down while waiting, in which case recovering it
-		// would resurrect a client the bridge has already disconnected. Reconnect checks that
-		// too (under the lock Disconnect holds), as the connection can still end after this.
+		// would resurrect a client the bridge has already disconnected.
 		select {
 		case <-dp.stop:
-			return
-		case <-dp.ctx.Done():
 			return
 		default:
 		}
@@ -389,8 +384,6 @@ func (dp *dittoPinger) Loop() {
 				dp.Ping(pingID, defaultPingTimeout, newResetter())
 			}
 		case <-dp.stop:
-			return
-		case <-dp.ctx.Done():
 			return
 		}
 		if dp.client.shouldDoDataReceiveCheck() {
@@ -462,46 +455,9 @@ func tryReadBody(resp io.ReadCloser) []byte {
 	return data
 }
 
-// pollListener is a long polling loop, registered before it's started.
-type pollListener struct {
-	id int64
-	// gen is the session generation the loop belongs to: its requests stop once the client was disconnected.
-	gen uint64
-}
-
-// newListener registers a long polling loop for the current session generation, which stops any earlier
-// one. Disconnect stops it even if the loop hasn't started running yet.
-func (c *Client) newListener() pollListener {
-	c.connLock.Lock()
-	defer c.connLock.Unlock()
-	return c.newListenerLocked()
-}
-
-// newListenerLocked is newListener with connLock held, after the caller checked the session generation.
-func (c *Client) newListenerLocked() pollListener {
-	return pollListener{id: c.listenID.Add(1), gen: c.sessionGen.Load()}
-}
-
-// waitRetry waits d before the long polling loop retries. It returns false if the loop was stopped or ctx
-// was cancelled in the meantime.
-func (c *Client) waitRetry(ctx context.Context, listenID int64, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return c.listenID.Load() == listenID
-	case <-ctx.Done():
-		return false
-	}
-}
-
-// doLongPoll runs the long polling loop of listener. onFirstConnect, if set, is started once the first
-// connection is open, with the loop's context (bound to the listener's session generation).
-func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn, background bool, onFirstConnect func(ctx context.Context)) bool {
-	listenID := listener.id
+func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFirstConnect func()) bool {
+	listenID := c.listenID.Add(1)
 	listenReqID := uuid.NewString()
-	// Requests of a loop that outlived its session aren't sent.
-	ctx = withSessionGen(ctx, listener.gen)
 
 	origCtx := ctx
 	log := c.Logger.With().Int64("listen_id", listenID).Logger()
@@ -529,12 +485,7 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 	invalidStreams := 0
 	var disconnectedAt time.Time
 	for c.listenID.Load() == listenID {
-		var err error
-		if !c.authFailures.cookieConfirmationPending() || !c.AuthData.tachyonTokenUsable(time.Now()) {
-			// While a cookie rejection waits for confirmation, poll with the token as long as it works, so that
-			// the poll (rather than a token refresh) gives the confirming answer.
-			err = c.refreshAuthTokenOpts(ctx, nil, false)
-		}
+		err := c.refreshAuthTokenOpts(ctx, nil, false)
 		if err != nil {
 			if errors.Is(err, ErrClientDisconnected) || c.listenID.Load() != listenID {
 				log.Debug().Err(err).Msg("Long polling was stopped while refreshing auth token")
@@ -559,9 +510,7 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 				sleepSeconds = errorCount * 2
 			}
 			log.Err(err).Int("sleep_seconds", sleepSeconds).Msg("Error refreshing auth token, retrying in a while")
-			if !c.waitRetry(ctx, listenID, time.Duration(sleepSeconds)*time.Second) {
-				return ctx.Err() == nil
-			}
+			time.Sleep(time.Duration(sleepSeconds) * time.Second)
 			continue
 		}
 		if loggedIn && !background && c.authFailures.needsAccountCheck() {
@@ -595,10 +544,6 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 		resp, err := c.makeProtobufHTTPRequestContext(connCtx, url, payload, ContentTypePBLite, true)
 		if err != nil {
 			cancel()
-			if errors.Is(err, ErrClientDisconnected) || c.listenID.Load() != listenID {
-				log.Debug().Err(err).Msg("Long polling was stopped while connecting")
-				return true
-			}
 			if loggedIn {
 				c.triggerEvent(&events.ListenTemporaryError{Error: err})
 			}
@@ -611,9 +556,7 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 				sleepSeconds = errorCount * 2
 			}
 			log.Err(err).Int("sleep_seconds", sleepSeconds).Msg("Error making listen request, retrying in a while")
-			if !c.waitRetry(ctx, listenID, time.Duration(sleepSeconds)*time.Second) {
-				return ctx.Err() == nil
-			}
+			time.Sleep(time.Duration(sleepSeconds) * time.Second)
 			continue
 		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -647,9 +590,7 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 				Int("statusCode", resp.StatusCode).
 				Int("sleep_seconds", sleepSeconds).
 				Msg("Error in long polling, retrying in a while")
-			if !c.waitRetry(ctx, listenID, time.Duration(sleepSeconds)*time.Second) {
-				return ctx.Err() == nil
-			}
+			time.Sleep(time.Duration(sleepSeconds) * time.Second)
 			continue
 		}
 		if c.listenID.Load() != listenID {
@@ -668,7 +609,7 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 			go c.requestUpdatesAfterGap(&log, "long polling was disconnected")
 		}
 		if onFirstConnect != nil {
-			go onFirstConnect(ctx)
+			go onFirstConnect()
 			onFirstConnect = nil
 		}
 		// A 200 response is only proof that the credentials work once it turned out to be a long polling
@@ -715,8 +656,10 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 				Int("invalid_streams", invalidStreams).
 				Stringer("retry_in", sleep).
 				Msg("Long polling response wasn't a valid stream, retrying in a while")
-			if !c.waitRetry(ctx, listenID, sleep) {
-				return ctx.Err() == nil
+			select {
+			case <-time.After(sleep):
+			case <-ctx.Done():
+				return false
 			}
 		}
 	}

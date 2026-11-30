@@ -24,8 +24,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -79,18 +77,17 @@ var (
 	ErrPairStartUnknown       = bridgev2.RespError(mautrix.MUnknown.WithMessage(pairingErrMsgStartUnknown))
 	ErrPairWaitUnknown        = bridgev2.RespError(mautrix.MUnknown.WithMessage(pairingErrMsgWaitUnknown))
 	ErrPairQRRefreshUnknown   = bridgev2.RespError(mautrix.MUnknown.WithMessage(pairingErrMsgQRRefreshUnknown))
-	ErrPairDifferentPhone     = bridgev2.RespError{Err: "This is a different Google Messages phone or account. Pair the phone used for this login.", ErrCode: "FI.MAU.GMESSAGES.PAIR_DIFFERENT_PHONE", StatusCode: http.StatusBadRequest}
 )
 
 var LoginFlows = []bridgev2.LoginFlow{{
 	Name:        msgFlowGoogleName.Message(),
 	Description: msgFlowGoogleDescription.Message(),
 	ID:          LoginFlowIDGoogle,
-}, {
-	Name:        msgFlowQRName.Message(),
-	Description: msgFlowQRDescription.Message(),
+}, /*, {
+	Name:        "QR",
+	Description: "Pair by scanning a QR code on your phone",
 	ID:          LoginFlowIDQR,
-}}
+}*/}
 
 func (gc *GMConnector) GetLoginFlows() []bridgev2.LoginFlow {
 	return LoginFlows
@@ -115,42 +112,13 @@ type QRLoginProcess struct {
 	PrevStart   time.Time
 	MaxAttempts int
 
-	previous *GMClient
-	// switchConfirmed is set once the user confirmed a re-login that switches the pairing method.
-	switchConfirmed bool
-	bgCancel        context.CancelFunc
+	bgCancel context.CancelFunc
 }
 
-var (
-	_ bridgev2.LoginProcessDisplayAndWait = (*QRLoginProcess)(nil)
-	_ bridgev2.LoginProcessWithOverride   = (*QRLoginProcess)(nil)
-	_ bridgev2.LoginProcessUserInput      = (*QRLoginProcess)(nil)
-)
-
-// SubmitUserInput takes the confirmation of a re-login that switches to QR pairing.
-func (ql *QRLoginProcess) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
-	if ql.previous == nil || ql.switchConfirmed {
-		return nil, errors.New("no confirmation was asked for")
-	} else if err := checkSwitchConfirmation(input); err != nil {
-		return nil, err
-	}
-	ql.switchConfirmed = true
-	return ql.Start(ctx)
-}
-
-func (ql *QRLoginProcess) StartWithOverride(ctx context.Context, override *bridgev2.UserLogin) (*bridgev2.LoginStep, error) {
-	var err error
-	ql.previous, err = getReloginClient(ql.User, override)
-	if err != nil {
-		return nil, err
-	} else if ql.previous.needsSwitchConfirmation(true) {
-		return confirmSwitchStep(override, true), nil
-	}
-	return ql.Start(ctx)
-}
+var _ bridgev2.LoginProcessDisplayAndWait = (*QRLoginProcess)(nil)
 
 func (ql *QRLoginProcess) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
-	ql.PairSuccess = make(chan *gmproto.PairedData, 1)
+	ql.PairSuccess = make(chan *gmproto.PairedData)
 	ql.Client = libgm.NewClient(
 		libgm.NewAuthData(),
 		nil,
@@ -161,10 +129,7 @@ func (ql *QRLoginProcess) Start(ctx context.Context) (*bridgev2.LoginStep, error
 		ql.Client.Logger.Warn().Type("event_type", evt).Msg("Unexpected pre-pairing event")
 	})
 	callback := func(data *gmproto.PairedData) {
-		select {
-		case ql.PairSuccess <- data:
-		default:
-		}
+		ql.PairSuccess <- data
 	}
 	ql.Client.PairCallback.Store(&callback)
 	err := ql.Client.FetchConfig(ctx)
@@ -175,27 +140,18 @@ func (ql *QRLoginProcess) Start(ctx context.Context) (*bridgev2.LoginStep, error
 	ql.bgCancel = bgCancel
 	qr, err := ql.Client.StartLogin(bgCtx)
 	if err != nil {
-		ql.Cancel()
 		return nil, fmt.Errorf("%w: %w", ErrPairStartUnknown, err)
 	}
 	ql.PrevStart = time.Now()
-	return ql.qrStep(qr), nil
-}
-
-func (ql *QRLoginProcess) qrStep(qr string) *bridgev2.LoginStep {
-	instructions := msgStepQRInstructions
-	if ql.previous != nil {
-		instructions = msgStepQRReloginInstructions
-	}
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeDisplayAndWait,
 		StepID:       LoginStepIDQR,
-		Instructions: instructions.Message(),
+		Instructions: msgStepQRInstructions.Message(),
 		DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
 			Type: bridgev2.LoginDisplayTypeQR,
 			Data: qr,
 		},
-	}
+	}, nil
 }
 
 func (ql *QRLoginProcess) Cancel() {
@@ -211,7 +167,6 @@ const QRExpiryTime = 30 * time.Second
 
 func (ql *QRLoginProcess) Wait(ctx context.Context) (*bridgev2.LoginStep, error) {
 	after := time.NewTimer(time.Until(ql.PrevStart.Add(QRExpiryTime)))
-	defer after.Stop()
 	select {
 	case data := <-ql.PairSuccess:
 		defer func() {
@@ -219,7 +174,7 @@ func (ql *QRLoginProcess) Wait(ctx context.Context) (*bridgev2.LoginStep, error)
 				c()
 			}
 		}()
-		return ql.Main.finishLogin(ctx, ql.User, ql.Client, ql.previous, ql.switchConfirmed, true, data.GetMobile().GetSourceID(), "")
+		return ql.Main.finishLogin(ctx, ql.User, ql.Client, true, data.GetMobile().GetSourceID(), "")
 	case <-after.C:
 		ql.MaxAttempts--
 		if ql.MaxAttempts <= 0 {
@@ -232,7 +187,15 @@ func (ql *QRLoginProcess) Wait(ctx context.Context) (*bridgev2.LoginStep, error)
 			return nil, fmt.Errorf("%w: %w", ErrPairQRRefreshUnknown, err)
 		}
 		ql.PrevStart = time.Now()
-		return ql.qrStep(newQR), nil
+		return &bridgev2.LoginStep{
+			Type:         bridgev2.LoginStepTypeDisplayAndWait,
+			StepID:       LoginStepIDQR,
+			Instructions: msgStepQRInstructions.Message(),
+			DisplayAndWaitParams: &bridgev2.LoginDisplayAndWaitParams{
+				Type: bridgev2.LoginDisplayTypeQR,
+				Data: newQR,
+			},
+		}, nil
 	case <-ctx.Done():
 		ql.Cancel()
 		return nil, ctx.Err()
@@ -240,19 +203,16 @@ func (ql *QRLoginProcess) Wait(ctx context.Context) (*bridgev2.LoginStep, error)
 }
 
 type GoogleLoginProcess struct {
-	Main   *GMConnector
-	User   *bridgev2.User
-	Client *libgm.Client
-	Sess   *libgm.PairingSession
+	Main     *GMConnector
+	User     *bridgev2.User
+	Client   *libgm.Client
+	Sess     *libgm.PairingSession
+	Override *bridgev2.UserLogin
 
-	previous *GMClient
-	// switchConfirmed is set once the user confirmed a re-login that switches the pairing method.
-	switchConfirmed bool
-	bgCancel        context.CancelFunc
+	bgCancel context.CancelFunc
 }
 
 var (
-	_ bridgev2.LoginProcessUserInput      = (*GoogleLoginProcess)(nil)
 	_ bridgev2.LoginProcessDisplayAndWait = (*GoogleLoginProcess)(nil)
 	_ bridgev2.LoginProcessCookies        = (*GoogleLoginProcess)(nil)
 	_ bridgev2.LoginProcessWithOverride   = (*GoogleLoginProcess)(nil)
@@ -305,79 +265,89 @@ func (gl *GoogleLoginProcess) Cancel() {
 	}
 }
 
-// SubmitUserInput takes the confirmation of a re-login that switches to Google account pairing.
-func (gl *GoogleLoginProcess) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
-	if gl.previous == nil || gl.switchConfirmed {
-		return nil, errors.New("no confirmation was asked for")
-	} else if err := checkSwitchConfirmation(input); err != nil {
-		return nil, err
-	}
-	gl.switchConfirmed = true
-	return gl.startRelogin(ctx)
-}
-
 func (gl *GoogleLoginProcess) Start(ctx context.Context) (*bridgev2.LoginStep, error) {
 	return loginStepCookies, nil
 }
 
 func (gl *GoogleLoginProcess) StartWithOverride(ctx context.Context, override *bridgev2.UserLogin) (*bridgev2.LoginStep, error) {
-	previous, err := getReloginClient(gl.User, override)
-	if err != nil {
-		return nil, err
-	}
-	gl.previous = previous
-	if previous.needsSwitchConfirmation(false) {
-		return confirmSwitchStep(override, false), nil
-	}
-	return gl.startRelogin(ctx)
-}
-
-func (gl *GoogleLoginProcess) startRelogin(ctx context.Context) (*bridgev2.LoginStep, error) {
-	sess := gl.previous.sessionForRelogin()
-	if sess != nil && sess.IsGoogleAccount() && !sess.HasPairing() && sess.HasCookies() {
-		return gl.submitWithAuthData(ctx, sess.CopyForRepair(), true)
+	meta := override.Metadata.(*UserLoginMetadata)
+	// Only allow reauth if the target login has crypto keys and was signed in with Google.
+	if meta != nil && meta.Session != nil && meta.Session.HasPairing() {
+		gl.Override = override
+	} else if meta != nil && meta.Session != nil && meta.Session.HasCookies() {
+		step, err := gl.submitWithAuthData(ctx, meta.Session.CopyForRepair(), true)
+		if step != nil || err != nil {
+			return step, err
+		}
 	}
 	return loginStepCookies, nil
 }
 
-func (gl *GoogleLoginProcess) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
-	ad := libgm.NewAuthData()
-	ad.SetCookies(cookies)
-	if gl.previous != nil {
-		if sess := gl.previous.sessionForRelogin(); sess != nil && sess.IsGoogleAccount() {
-			if reuse := sess.CopyForReauth(cookies); reuse != nil {
-				step, err := gl.reusePairing(ctx, reuse)
-				if step != nil || err != nil {
-					return step, err
-				}
-			}
-			ad.DestPhoneID = sess.DestPhoneID
-		}
+func (gl *GoogleLoginProcess) doOverrideLogin(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
+	meta := gl.Override.Metadata.(*UserLoginMetadata)
+	cli := gl.Override.Client.(*GMClient)
+	if meta.Session == nil {
+		zerolog.Ctx(ctx).Warn().Msg("No session found for overriding login")
+		return nil, nil
 	}
-	return gl.submitWithAuthData(ctx, ad, false)
+	if cli.Client == nil {
+		cli.NewClient()
+	}
+	if cli.Client == nil {
+		zerolog.Ctx(ctx).Warn().Msg("Client wasn't created as expected for overriding login")
+		return nil, nil
+	}
+	bgCtx := cli.Client.Logger.WithContext(gl.Main.br.BackgroundCtx)
+	meta.Session.SetCookies(cookies)
+	zerolog.Ctx(ctx).Debug().Msg("Trying to re-authenticate existing pairing with new cookies")
+	err := cli.Client.FetchConfig(ctx)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch config after Google relogin")
+	} else if cli.Client.Config.GetDeviceInfo().GetEmail() != meta.Session.Mobile.GetSourceID() {
+		zerolog.Ctx(ctx).Err(err).
+			Str("old_login", meta.Session.Mobile.GetSourceID()).
+			Str("new_login", cli.Client.Config.GetDeviceInfo().GetEmail()).
+			Msg("Reauthenticated with wrong account")
+	} else if err = cli.connectAfterRelogin(bgCtx); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to reconnect existing client after Google relogin")
+	} else {
+		err = gl.Override.Save(ctx)
+		if err != nil {
+			err = fmt.Errorf("failed to save cookies after relogin: %w", err)
+		}
+		return &bridgev2.LoginStep{
+			Type:         bridgev2.LoginStepTypeComplete,
+			StepID:       LoginStepIDComplete,
+			Instructions: msgStepReauthInstructions.Message(),
+			CompleteParams: &bridgev2.LoginCompleteParams{
+				UserLoginID: gl.Override.ID,
+				UserLogin:   gl.Override,
+			},
+		}, err
+	}
+	meta.Session.SetCookies(nil)
+	return nil, nil
 }
 
-func (gl *GoogleLoginProcess) reusePairing(ctx context.Context, ad *libgm.AuthData) (*bridgev2.LoginStep, error) {
-	client := libgm.NewClient(ad, gl.previous.Meta.PublicPushKeys(), gl.User.Log, gl.Main.br.GetHTTPClientSettings())
-	defer client.Disconnect()
-	if err := client.FetchConfig(ctx); err != nil {
-		zerolog.Ctx(ctx).Debug().Err(err).Msg("Failed to fetch config with replacement cookies")
-		return nil, nil
-	} else if email := client.Config.GetDeviceInfo().GetEmail(); email == "" {
-		return nil, nil
-	} else if !strings.EqualFold(email, ad.Mobile.GetSourceID()) {
-		return nil, ErrPairDifferentPhone
+// connectAfterRelogin connects the existing libgm client after new cookies were set. Unlike Connect, it fails
+// at once if Google rejects the credentials, so the login can report it. Like Connect, it resumes saving the
+// credentials, which stopped when the session was invalidated. The caller saves the login right after, which
+// covers credentials that changed before the saver started.
+func (gc *GMClient) connectAfterRelogin(ctx context.Context) error {
+	gc.resetPushStream()
+	return gc.sessionSave.startAfter(func() error { return gc.Client.Connect(ctx) })
+}
+
+func (gl *GoogleLoginProcess) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
+	if gl.Override != nil {
+		success, err := gl.doOverrideLogin(ctx, cookies)
+		if success != nil || err != nil {
+			return success, err
+		}
 	}
-	if err := client.RefreshAuthToken(ctx); err != nil {
-		zerolog.Ctx(ctx).Debug().Err(err).Msg("Could not reuse existing pairing with replacement cookies")
-		return nil, nil
-	}
-	// The same pairing as the login's session, so the same phone.
-	ul, err := gl.previous.replaceLoginSession(ctx, ad, false, "", ad.Mobile.GetSourceID(), true)
-	if err != nil {
-		return nil, err
-	}
-	return completeLoginStep(ul, true), nil
+	ad := libgm.NewAuthData()
+	ad.Cookies = cookies
+	return gl.submitWithAuthData(ctx, ad, false)
 }
 
 func (gl *GoogleLoginProcess) submitWithAuthData(ctx context.Context, ad *libgm.AuthData, repair bool) (*bridgev2.LoginStep, error) {
@@ -398,26 +368,19 @@ func (gl *GoogleLoginProcess) submitWithAuthData(ctx context.Context, ad *libgm.
 	if err != nil {
 		if repair {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch config to re-pair with existing cookies")
-			return loginStepCookies, nil
+			return nil, nil
 		}
 		return nil, fmt.Errorf("%w: %w", ErrPairStartUnknown, err)
 	} else if repair && gl.Client.Config.GetDeviceInfo().GetEmail() == "" {
 		zerolog.Ctx(ctx).Debug().Msg("No email found in config, can't re-pair with existing cookies")
-		return loginStepCookies, nil
-	}
-	if gl.previous != nil {
-		knownID := gl.previous.Meta.knownPhoneID(gl.previous.UserLogin.ID, false)
-		knownEmail, _, _ := strings.Cut(knownID, "/")
-		if email := gl.Client.Config.GetDeviceInfo().GetEmail(); knownEmail != "" && email != "" && !strings.EqualFold(knownEmail, email) {
-			return nil, ErrPairDifferentPhone
-		}
+		return nil, nil
 	}
 	var emoji string
 	bgCtx, cancel := context.WithCancel(gl.Client.Logger.WithContext(gl.Main.br.BackgroundCtx))
 	gl.bgCancel = cancel
 	emoji, gl.Sess, err = gl.Client.StartGaiaPairing(ctx, bgCtx)
 	if err != nil {
-		gl.Cancel()
+		gl.Client.Disconnect()
 		var reqErr events.RequestError
 		switch {
 		case errors.Is(err, libgm.ErrNoDevicesFound):
@@ -474,65 +437,11 @@ func (gl *GoogleLoginProcess) Wait(ctx context.Context) (*bridgev2.LoginStep, er
 			return nil, fmt.Errorf("%w: %w", ErrPairWaitUnknown, err)
 		}
 	}
-	return gl.Main.finishLogin(ctx, gl.User, gl.Client, gl.previous, gl.switchConfirmed, false, phoneID, gl.Client.AuthData.Mobile.GetSourceID())
+	return gl.Main.finishLogin(ctx, gl.User, gl.Client, false, phoneID, gl.Client.AuthData.Mobile.GetSourceID())
 }
 
-// finishLogin stores a new pairing: in the login it re-authenticates (previous), in the login the phone
-// already belongs to, or in a new login. switchConfirmed says that the user confirmed a re-login that
-// switches the pairing method. If the pairing can't be stored, it's removed from the phone.
-func (gc *GMConnector) finishLogin(ctx context.Context, user *bridgev2.User, client *libgm.Client, previous *GMClient, switchConfirmed, qr bool, phoneID, remoteName string) (step *bridgev2.LoginStep, err error) {
+func (gc *GMConnector) finishLogin(ctx context.Context, user *bridgev2.User, client *libgm.Client, qr bool, phoneID, remoteName string) (*bridgev2.LoginStep, error) {
 	client.Disconnect()
-	staged := &stagedPairing{session: client.AuthData}
-	defer func() {
-		if err != nil {
-			staged.revoke(gc, user.Log)
-		}
-	}()
-	if phoneID == "" {
-		return nil, fmt.Errorf("%w: pairing returned no phone ID", ErrPairWaitUnknown)
-	}
-	if qr {
-		// Reconnecting before the phone saves the pair data can cause it to unpair the bridge.
-		select {
-		case <-time.After(qrPairSettleDelay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	// Check which login the phone belongs to and store it there in one go, so that two logins can't claim
-	// the same phone.
-	gc.phoneClaimLock.Lock()
-	defer gc.phoneClaimLock.Unlock()
-	target, err := gc.reloginTarget(ctx, user, previous, qr, phoneID)
-	if err != nil {
-		return nil, err
-	} else if target != nil {
-		// An explicit re-login confirmed a switch of pairing method for previous only.
-		confirmed := switchConfirmed && target == previous
-		ul, swapErr := target.replaceLoginSession(ctx, client.AuthData, qr, phoneID, remoteName, confirmed)
-		if ul != nil {
-			// Stored in the login, so it's no longer staged. If the login was removed before the new session
-			// connected (swapErr), its deletion takes care of the pairing.
-			staged.keep()
-		}
-		if swapErr != nil {
-			return nil, swapErr
-		}
-		return completeLoginStep(ul, true), nil
-	}
-	ul, err := gc.newLogin(ctx, user, client.AuthData, qr, phoneID, remoteName)
-	if err != nil {
-		return nil, err
-	}
-	ul.Client.Connect(ul.Log.WithContext(gc.br.BackgroundCtx))
-	return completeLoginStep(ul, false), nil
-}
-
-// qrPairSettleDelay is how long to wait after QR pairing before using the pairing. It's a variable so that
-// tests can shorten it.
-var qrPairSettleDelay = 2 * time.Second
-
-func (gc *GMConnector) newLogin(ctx context.Context, user *bridgev2.User, session *libgm.AuthData, qr bool, phoneID, remoteName string) (*bridgev2.UserLogin, error) {
 	loginID := networkid.UserLoginID(phoneID)
 	var idPrefix string
 	if gc.Config.DeterministicIDPrefix {
@@ -545,108 +454,32 @@ func (gc *GMConnector) newLogin(ctx context.Context, user *bridgev2.User, sessio
 			return nil, fmt.Errorf("failed to get login prefix: %w", err)
 		}
 	}
-	meta := &UserLoginMetadata{IDPrefix: idPrefix}
-	meta.swapSession(loginID, session, qr, phoneID)
-	return user.NewLogin(ctx, &database.UserLogin{
+	ul, err := user.NewLogin(ctx, &database.UserLogin{
 		ID:         loginID,
 		RemoteName: remoteName,
-		Metadata:   meta,
-	}, newLoginParams())
-}
-
-func newLoginParams() *bridgev2.NewLoginParams {
-	return &bridgev2.NewLoginParams{
-		// reloginTarget already refused phones that belong to another user's login, and sent the phones of
-		// existing logins to the in-place swap. Reusing an existing login here would copy the session into
-		// the metadata its old client still holds.
-		DeleteOnConflict:  false,
-		DontReuseExisting: true,
+		Metadata: &UserLoginMetadata{
+			Session:  client.AuthData,
+			IDPrefix: idPrefix,
+		},
+	}, &bridgev2.NewLoginParams{
+		DeleteOnConflict: true,
+	})
+	if err != nil {
+		return nil, err
 	}
-}
-
-func completeLoginStep(ul *bridgev2.UserLogin, relogin bool) *bridgev2.LoginStep {
-	instructions := msgStepCompleteInstructions
-	if relogin {
-		instructions = msgStepReauthInstructions
+	if qr {
+		// Sleep for a bit to let the phone save the pair data. If we reconnect too quickly,
+		// the phone won't recognize the session the bridge will get unpaired.
+		time.Sleep(2 * time.Second)
 	}
+	ul.Client.Connect(ul.Log.WithContext(gc.br.BackgroundCtx))
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeComplete,
 		StepID:       LoginStepIDComplete,
-		Instructions: instructions.Message(),
+		Instructions: msgStepCompleteInstructions.Message(),
 		CompleteParams: &bridgev2.LoginCompleteParams{
 			UserLoginID: ul.ID,
 			UserLogin:   ul,
 		},
-	}
-}
-
-func getReloginClient(user *bridgev2.User, override *bridgev2.UserLogin) (*GMClient, error) {
-	if override == nil || override.UserMXID != user.MXID {
-		return nil, errors.New("you can only re-authenticate your own login")
-	}
-	client, ok := override.Client.(*GMClient)
-	if !ok || client.replaced.Load() {
-		return nil, bridgev2.ErrLoginChangedConcurrently
-	}
-	return client, nil
-}
-
-func (gc *GMClient) sessionForRelogin() *libgm.AuthData {
-	gc.sessionLock.Lock()
-	defer gc.sessionLock.Unlock()
-	return gc.Meta.Session
-}
-
-// knownPhoneID falls back to the original login ID for logins created before the bridge
-// saved both pairing identities. Google IDs contain an account email and a phone timestamp.
-func (m *UserLoginMetadata) knownPhoneID(originalID networkid.UserLoginID, qr bool) string {
-	m.lock.RLock()
-	defer m.lock.RUnlock()
-	return m.knownPhoneIDUnlocked(originalID, qr)
-}
-
-func (m *UserLoginMetadata) knownPhoneIDUnlocked(originalID networkid.UserLoginID, qr bool) string {
-	if qr && m.QRPhoneID != "" {
-		return m.QRPhoneID
-	} else if !qr && m.GooglePhoneID != "" {
-		return m.GooglePhoneID
-	}
-	email, phone, _ := strings.Cut(string(originalID), "/")
-	_, err := strconv.ParseUint(phone, 10, 64)
-	originalQR := err != nil || !strings.Contains(email, "@")
-	if qr == originalQR {
-		return string(originalID)
-	}
-	return ""
-}
-
-// sessionFields are the fields of UserLoginMetadata that a re-login replaces.
-type sessionFields struct {
-	session       *libgm.AuthData
-	qrPhoneID     string
-	googlePhoneID string
-}
-
-// swapSession puts session into the metadata in place and records phoneID as the login's phone ID for the
-// pairing method, keeping the phone ID of the other method. It returns the previous values for
-// restoreSession.
-func (m *UserLoginMetadata) swapSession(originalID networkid.UserLoginID, session *libgm.AuthData, qr bool, phoneID string) sessionFields {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	previous := sessionFields{session: m.Session, qrPhoneID: m.QRPhoneID, googlePhoneID: m.GooglePhoneID}
-	m.QRPhoneID = m.knownPhoneIDUnlocked(originalID, true)
-	m.GooglePhoneID = m.knownPhoneIDUnlocked(originalID, false)
-	if qr && phoneID != "" {
-		m.QRPhoneID = phoneID
-	} else if phoneID != "" {
-		m.GooglePhoneID = phoneID
-	}
-	m.Session = session
-	return previous
-}
-
-func (m *UserLoginMetadata) restoreSession(previous sessionFields) {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	m.Session, m.QRPhoneID, m.GooglePhoneID = previous.session, previous.qrPhoneID, previous.googlePhoneID
+	}, nil
 }
