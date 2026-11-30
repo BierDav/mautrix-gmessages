@@ -80,6 +80,7 @@ type GMClient struct {
 	pushStreamGen          atomic.Uint64
 	pushStreamStart        atomic.Int64
 	avatarFetchTimedOutAt  atomic.Int64
+	sessionSavePending     atomic.Bool
 
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]
 	chatInfoFetchFailed  *exsync.Map[string, time.Time]
@@ -240,6 +241,7 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 }
 
 func (gc *GMClient) Disconnect() {
+	gc.flushSessionSave()
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
 	gc.batteryLow = false

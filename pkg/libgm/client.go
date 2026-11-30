@@ -99,15 +99,26 @@ func (ad *AuthData) AddCookiesToRequest(req *http.Request) {
 	}
 }
 
-func (ad *AuthData) UpdateCookiesFromResponse(resp *http.Response) {
+// UpdateCookiesFromResponse merges the cookies the response sets into the auth data and returns the names
+// of the cookies whose value changed. Cookies being deleted or set to an empty value are ignored, so that
+// a response can't take away a cookie the session needs.
+func (ad *AuthData) UpdateCookiesFromResponse(resp *http.Response) (changed []string) {
 	ad.CookiesLock.Lock()
 	defer ad.CookiesLock.Unlock()
 	if ad.Cookies == nil {
-		return
+		return nil
 	}
+	now := time.Now()
 	for _, cookie := range resp.Cookies() {
-		ad.Cookies[cookie.Name] = cookie.Value
+		if cookie.Value == "" || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && cookie.Expires.Before(now)) {
+			continue
+		}
+		if ad.Cookies[cookie.Name] != cookie.Value {
+			ad.Cookies[cookie.Name] = cookie.Value
+			changed = append(changed, cookie.Name)
+		}
 	}
+	return changed
 }
 
 func (ad *AuthData) HasCookies() bool {

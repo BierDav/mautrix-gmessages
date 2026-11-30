@@ -151,6 +151,8 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 				log.Err(err).Msg("Failed to update session in database")
 			}
 		}()
+	case *events.CookiesUpdated:
+		gc.scheduleSessionSave("cookies updated")
 	case *gmproto.Conversation:
 		gc.chatInfoCache.Set(evt.ConversationID, evt)
 		if gc.noDataReceivedRecently {

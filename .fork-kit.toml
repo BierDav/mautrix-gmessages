@@ -38,3 +38,19 @@ paths = [
 ]
 tests = ["pkg/libgm/authrecovery_test.go"]
 upstream = "none"
+
+[[patch]]
+id = "persist-cookies"
+summary = "Cookies Google changes on any response are merged (deletions ignored) and saved to the login within seconds and on disconnect, so a restart never resumes with stale cookies"
+paths = [
+  "pkg/libgm/client.go",
+  "pkg/libgm/cookies.go",
+  "pkg/libgm/cookies_test.go",
+  "pkg/libgm/events/cookies.go",
+  "pkg/connector/sessionsave.go",
+  "pkg/connector/client.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/login.go",
+]
+tests = ["pkg/libgm/cookies_test.go"]
+upstream = "none"
