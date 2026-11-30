@@ -181,9 +181,38 @@ func (gc *GMClient) handleRemoteEcho(rawEvt bridgev2.RemoteMessage, dbMessage *d
 	return true, bridgev2.ErrNoStatus
 }
 
+// errNoUsableSIM fails a Matrix event that would go out without a SIM to send from.
+func errNoUsableSIM(sel simSelection) error {
+	return bridgev2.WrapErrorInStatus(errors.New("no usable SIM to send from")).
+		WithStatus(event.MessageStatusFail).
+		WithErrorReason(event.MessageStatusGenericError).
+		WithMessage(sel.SendError()).
+		WithIsCertain(true).
+		WithSendNotice(true)
+}
+
 func (gc *GMClient) ConvertMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage, txnID networkid.TransactionID) (*gmproto.SendMessageRequest, error) {
 	portalMeta := msg.Portal.Metadata.(*PortalMetadata)
-	sim := gc.GetSIM(msg.Portal)
+	simSel := gc.selectPortalSIM(portalMeta)
+	if gc.applyPortalSIM(ctx, msg.Portal, simSel) {
+		if err := msg.Portal.Save(ctx); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to save portal after SIM change")
+		}
+	}
+	if simSel.NoSIM {
+		zerolog.Ctx(ctx).Warn().
+			Str("wanted_sim_id", simSel.WantedID).
+			Bool("ambiguous", simSel.Ambiguous).
+			Msg("No usable SIM to send from, failing message")
+		return nil, errNoUsableSIM(simSel)
+	} else if simSel.Fallback {
+		zerolog.Ctx(ctx).Warn().
+			Str("wanted_sim_id", simSel.WantedID).
+			Str("sim_id", simSel.ParticipantID()).
+			Str("sim_source", string(simSel.Source)).
+			Msg("Room's SIM is unusable, sending from another SIM")
+	}
+	sim := simSel.Card()
 	conversationID, err := gc.conversationIDForPortal(ctx, msg.Portal)
 	if err != nil {
 		return nil, err
@@ -194,7 +223,7 @@ func (gc *GMClient) ConvertMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 			TmpID:                 string(txnID),
 			MessagePayloadContent: nil,
 			ConversationID:        conversationID,
-			ParticipantID:         portalMeta.OutgoingID,
+			ParticipantID:         simSel.ParticipantID(),
 			TmpID2:                string(txnID),
 		},
 		SIMPayload: sim.GetSIMData().GetSIMPayload(),
@@ -301,7 +330,7 @@ func (gc *GMClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2
 
 func (gc *GMClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (bridgev2.MatrixReactionPreResponse, error) {
 	return bridgev2.MatrixReactionPreResponse{
-		SenderID: gc.MakeUserID(msg.Portal.Metadata.(*PortalMetadata).OutgoingID),
+		SenderID: gc.MakeUserID(gc.selectPortalSIM(msg.Portal.Metadata.(*PortalMetadata)).ParticipantID()),
 		Emoji:    variationselector.FullyQualify(msg.Content.RelatesTo.Key),
 	}, nil
 }
@@ -309,6 +338,10 @@ func (gc *GMClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.M
 func (gc *GMClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (reaction *database.Reaction, err error) {
 	if gc.Client == nil {
 		return nil, bridgev2.ErrNotLoggedIn
+	}
+	if sel := gc.selectPortalSIM(msg.Portal.Metadata.(*PortalMetadata)); sel.NoSIM {
+		// Reactions to SMS go out as text messages
+		return nil, errNoUsableSIM(sel)
 	}
 	action := gmproto.SendReactionRequest_ADD
 	if msg.ReactionToOverride != nil {
