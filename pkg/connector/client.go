@@ -50,16 +50,6 @@ type conversationMeta struct {
 	queuedMessageGen  uint64
 }
 
-type messageQueueWorker struct {
-	context.Context
-	cancel context.CancelFunc
-}
-
-type sessionScope struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-}
-
 type GMClient struct {
 	Main      *GMConnector
 	UserLogin *bridgev2.UserLogin
@@ -93,19 +83,6 @@ type GMClient struct {
 	avatarFetchTimedOutAt  atomic.Int64
 	sessionSave            sessionSaver
 	reactivate             reactivator
-	// sessionLock serializes changes to the session: connecting, disconnecting, invalidating it and
-	// replacing it with a re-login. It's taken before GMConnector.loginLock.
-	sessionLock sync.Mutex
-	eventLock   sync.RWMutex
-	// replaced is set once a re-login replaced this client with successor. A replaced client neither
-	// handles events nor saves the login.
-	replaced  atomic.Bool
-	successor *GMClient
-	// stopped is set while bridgev2 has disconnected the client (to delete the login, stop the bridge or
-	// recreate the client) and hasn't connected it again. A re-login doesn't swap in a session then.
-	stopped bool
-	// scope is cancelled when the client disconnects, which stops work started for that connection.
-	scope atomic.Pointer[sessionScope]
 
 	// portalSIMLock guards the SIM fields of portal metadata (see portalSIMState).
 	portalSIMLock sync.Mutex
@@ -131,8 +108,8 @@ type GMClient struct {
 	pendingSends     map[networkid.TransactionID]pendingSend
 	pendingSendsLock sync.Mutex
 
-	messageQueue       chan *libgm.WrappedMessage
-	messageQueueWorker atomic.Pointer[messageQueueWorker]
+	messageQueue     chan *libgm.WrappedMessage
+	stopMessageQueue atomic.Pointer[context.CancelFunc]
 
 	contactsFetchLock  sync.Mutex
 	contactsLock       sync.RWMutex
@@ -150,21 +127,10 @@ func (gc *GMClient) SuppressOutgoingTimeouts() bool {
 }
 
 func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
-	gcli, err := gc.newGMClient(ctx, login, login.Metadata.(*UserLoginMetadata))
-	if err != nil {
-		return err
-	}
-	gcli.NewClient()
-	login.Client = gcli
-	return nil
-}
-
-// newGMClient creates the client of login without its libgm client, which NewClient creates.
-func (gc *GMConnector) newGMClient(ctx context.Context, login *bridgev2.UserLogin, meta *UserLoginMetadata) (*GMClient, error) {
 	gcli := &GMClient{
 		Main:      gc,
 		UserLogin: login,
-		Meta:      meta,
+		Meta:      login.Metadata.(*UserLoginMetadata),
 
 		longPollingError:    errors.New("not connected"),
 		PhoneResponding:     true,
@@ -181,74 +147,29 @@ func (gc *GMConnector) newGMClient(ctx context.Context, login *bridgev2.UserLogi
 	}
 	convs, err := gc.DB.DirectConversation.GetAll(ctx, login.ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	emptyIDPortal := gcli.MakePortalID("")
 	for _, conv := range convs {
 		if conv.PortalID == emptyIDPortal {
 			err = gc.DB.DirectConversation.Delete(ctx, conv)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			continue
 		}
 		gcli.dmsByPhone[conv.PhoneNumber] = conv
 		gcli.dmsByConv[conv.PortalID] = conv
 	}
-	return gcli, nil
+	gcli.NewClient()
+	login.Client = gcli
+	return nil
 }
 
-// Connect is called by bridgev2. On a client that a re-login replaced, it connects the replacement, as
-// bridgev2 may still hold the old client.
 func (gc *GMClient) Connect(ctx context.Context) {
-	gc.sessionLock.Lock()
-	if next := gc.successor; next != nil {
-		gc.sessionLock.Unlock()
-		next.Connect(ctx)
-		return
-	}
-	defer gc.sessionLock.Unlock()
-	gc.stopped = false
-	gc.connectLocked(ctx)
-}
-
-// reconnect connects the client again on the connector's own initiative. Unlike Connect, it does nothing
-// once a re-login replaced the client or bridgev2 disconnected it.
-func (gc *GMClient) reconnect(ctx context.Context) {
-	gc.sessionLock.Lock()
-	defer gc.sessionLock.Unlock()
-	if gc.replaced.Load() || gc.stopped {
-		return
-	}
-	gc.connectLocked(ctx)
-}
-
-// sessionContext returns a context that's cancelled when the client disconnects, for work that belongs to
-// the current connection.
-func (gc *GMClient) sessionContext() context.Context {
-	if scope := gc.scope.Load(); scope != nil {
-		return scope.ctx
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	return ctx
-}
-
-func (gc *GMClient) connectLocked(ctx context.Context) {
-	if gc.replaced.Load() {
-		return
-	}
-	scopeCtx, cancel := context.WithCancel(gc.UserLogin.Log.WithContext(gc.Main.br.BackgroundCtx))
-	if previous := gc.scope.Swap(&sessionScope{ctx: scopeCtx, cancel: cancel}); previous != nil {
-		previous.cancel()
-	}
-	if hooks := gc.Main.testHooks; hooks != nil {
-		hooks.connect(gc)
-		return
-	}
 	gc.sessionSave.start()
 	gc.resetPushStream()
-	gc.startMessageQueue(ctx)
+	go gc.handleMessageQueue(ctx)
 	if gc.Client == nil {
 		gc.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateBadCredentials,
@@ -336,32 +257,10 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 	})
 }
 
-// Disconnect is called by bridgev2, e.g. before deleting the login. On a client that a re-login replaced,
-// it disconnects the replacement, as bridgev2 may still hold the old client.
 func (gc *GMClient) Disconnect() {
-	gc.sessionLock.Lock()
-	gc.stopped = true
-	next := gc.successor
-	if next == nil {
-		gc.disconnect()
-	}
-	gc.sessionLock.Unlock()
-	if next != nil {
-		next.Disconnect()
-	}
-}
-
-// disconnect stops the client's connection and the work that belongs to it.
-func (gc *GMClient) disconnect() {
-	if scope := gc.scope.Swap(nil); scope != nil {
-		scope.cancel()
-	}
 	gc.stopSessionSave()
 	gc.reactivate.stop()
 	gc.stopSIMRefresh()
-	if worker := gc.messageQueueWorker.Swap(nil); worker != nil {
-		worker.cancel()
-	}
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
 	gc.batteryLow = false
@@ -374,12 +273,7 @@ func (gc *GMClient) disconnect() {
 }
 
 func (gc *GMClient) ResetClient() {
-	gc.sessionLock.Lock()
-	defer gc.sessionLock.Unlock()
-	if gc.replaced.Load() {
-		return
-	}
-	gc.disconnect()
+	gc.Disconnect()
 	if cli := gc.Client; cli != nil {
 		cli.SetEventHandler(nil)
 		gc.Client = nil
@@ -408,18 +302,13 @@ func (gc *GMClient) IsLoggedIn() bool {
 }
 
 func (gc *GMClient) LogoutRemote(ctx context.Context) {
-	gc.sessionLock.Lock()
-	defer gc.sessionLock.Unlock()
-	if gc.replaced.Load() {
-		return
-	}
 	if cli := gc.Client; cli != nil {
 		err := cli.Unpair(ctx)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to send unpair request")
 		}
 	}
-	gc.disconnect()
+	gc.Disconnect()
 	gc.Meta.Session = nil
 	gc.Client = nil
 }
