@@ -139,31 +139,47 @@ func TestOutgoingMessages(t *testing.T) {
 
 func TestNormalizeE164(t *testing.T) {
 	tests := []struct {
-		in, cc, out string
-		ok          bool
+		name, in, cc, out string
+		ok                bool
 	}{
-		{"+4366012345678", "", "+4366012345678", true},
-		{"+43 660 123 45 678", "", "+4366012345678", true},
-		{"+43 (660) 123-45/678", "", "+4366012345678", true},
-		{"004366012345678", "", "+4366012345678", true},
-		{"066012345678", "43", "+4366012345678", true},
-		{"066012345678", "", "", false},
-		{"0660 12345678", "+43", "", false},
-		{"+1 650-555-1234", "43", "+16505551234", true},
-		{"6505", "43", "", false},
-		{"12345", "", "", false},
-		{"+12345", "", "", false},
-		{"+1234567890123456", "", "", false},
-		{"+0123456789", "", "", false},
-		{"A1-Info", "43", "", false},
-		{"someone@example.com", "", "", false},
-		{"+43+660", "", "", false},
-		{"", "", "", false},
+		// Rule 1: only digits, whitespace and + - ( ) . / are allowed
+		{"separators", "+43 (660) 123-45/678", "", "+4366012345678", true},
+		{"dots", "+43.660.12345678", "", "+4366012345678", true},
+		{"alphanumeric", "A1-Info", "43", "", false},
+		{"alphanumeric upper", "BANK-ALERT", "43", "", false},
+		{"email", "someone@example.com", "", "", false},
+		{"empty", "", "", "", false},
+		// Rule 2: + or 00 with 8 to 15 digits not starting with 0
+		{"plus", "+4366012345678", "", "+4366012345678", true},
+		{"plus spaces", "+43 660 123 45 678", "", "+4366012345678", true},
+		{"double zero", "004366012345678", "", "+4366012345678", true},
+		{"plus 8 digits", "+43123456", "", "+43123456", true},
+		{"plus 7 digits", "+4312345", "", "", false},
+		{"plus 15 digits", "+123456789012345", "", "+123456789012345", true},
+		{"plus 16 digits", "+1234567890123456", "", "", false},
+		{"plus leading 0", "+0123456789", "", "", false},
+		{"double zero 7 digits", "004312345", "", "", false},
+		{"double zero leading 0", "0004366012345", "43", "", false},
+		{"second plus", "+43+660123456", "", "", false},
+		{"foreign with cc", "+1 650-555-1234", "43", "+16505551234", true},
+		// Rule 3: 6 digits or fewer are short codes
+		{"short code", "6505", "43", "", false},
+		{"short code 6", "012345", "43", "", false},
+		{"short code spaced", " 65 05 ", "43", "", false},
+		// Rule 4: national numbers with a trunk 0 get the default country code
+		{"national", "0664 1234567", "43", "+436641234567", true},
+		{"national 7 digits", "0664123", "43", "+43664123", true},
+		{"national no cc", "066012345678", "", "", false},
+		{"national bad cc", "0660 12345678", "+43", "", false},
+		{"national without trunk 0", "6641234567", "43", "", false},
+		{"national too long", "0123456789012345", "43", "", false},
 	}
 	for _, test := range tests {
-		out, ok := NormalizeE164(test.in, test.cc)
-		assert.Equal(t, test.ok, ok, "ok for %q (cc %q)", test.in, test.cc)
-		assert.Equal(t, test.out, out, "output for %q (cc %q)", test.in, test.cc)
+		t.Run(test.name, func(t *testing.T) {
+			out, ok := NormalizeE164(test.in, test.cc)
+			assert.Equal(t, test.ok, ok, "ok for %q (cc %q)", test.in, test.cc)
+			assert.Equal(t, test.out, out, "output for %q (cc %q)", test.in, test.cc)
+		})
 	}
 }
 
@@ -173,13 +189,20 @@ func sha16(s string) string {
 }
 
 func TestHashNumber(t *testing.T) {
+	// The contract's vectors (GmessagesTest.kt)
+	assert.Equal(t, "18394f4611267280", HashNumber("0664 1234567", "43"))
+	assert.Equal(t, "18394f4611267280", HashNumber("+436641234567", "43"))
+	assert.Equal(t, "53bc54a568ccbd8f", HashNumber("Spusu Info", "43"))
+
 	assert.Equal(t, sha16("+4366012345678"), HashNumber("+43 660 12345678", ""))
 	assert.Equal(t, sha16("+4366012345678"), HashNumber("066012345678", "43"))
 	assert.Len(t, HashNumber("+4366012345678", ""), 16)
 	// Not normalizable: as given, lower-cased, without spaces
 	assert.Equal(t, sha16("a1-info"), HashNumber("A1-Info", ""))
-	assert.Equal(t, sha16("6505"), HashNumber(" 65 05 ", ""))
+	assert.Equal(t, sha16("bank-alert"), HashNumber("BANK-ALERT", "43"))
+	assert.Equal(t, sha16("6505"), HashNumber(" 65 05 ", "43"))
 	assert.Equal(t, sha16("mybank"), HashNumber("My Bank", ""))
+	assert.Equal(t, sha16("+4312345"), HashNumber("+43 12345", "43"), "too few digits after +")
 	assert.Equal(t, "+4366012345678", CanonicalNumber("0043 660 12345678", ""))
 }
 
