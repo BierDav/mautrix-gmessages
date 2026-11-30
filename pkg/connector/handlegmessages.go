@@ -202,6 +202,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 			// There's an extra layer of queueing because QueueRemoteEvent calls some methods on MessageEvent,
 			// which may need to fetch conversations from the phone (to get the stable ID).
 			gc.trackQueuedMessage(evt.GetConversationID(), evt.GetMessageID(), evt.GetTimestamp())
+			gc.recordSeenMessage(ctx, evt.Message)
 			select {
 			case gc.messageQueue <- evt:
 			default:

@@ -84,6 +84,7 @@ type GMClient struct {
 	pushStreamStart        atomic.Int64
 	avatarFetchTimedOutAt  atomic.Int64
 
+	simMismatchNoticed   *exsync.Set[string]
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]
 	chatInfoFetchFailed  *exsync.Map[string, time.Time]
 	conversationMeta     map[string]*conversationMeta
@@ -125,6 +126,7 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 		fullMediaRequests:   exsync.NewSet[fullMediaRequestKey](),
 		conversationMeta:    make(map[string]*conversationMeta),
 		chatInfoCache:       exsync.NewMap[string, *gmproto.Conversation](),
+		simMismatchNoticed:  exsync.NewSet[string](),
 		chatInfoFetchFailed: exsync.NewMap[string, time.Time](),
 		pendingSends:        make(map[networkid.TransactionID]pendingSend),
 		dmsByPhone:          make(map[string]*gmdb.DirectConversation),

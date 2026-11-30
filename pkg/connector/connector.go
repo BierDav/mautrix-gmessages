@@ -66,6 +66,7 @@ func (gc *GMConnector) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to revert stable ID migration: %w", err)
 	}
+	gc.startPhoneAgent()
 	return nil
 }
 
