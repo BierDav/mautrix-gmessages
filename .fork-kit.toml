@@ -20,4 +20,21 @@ ignore = [
   "docs/fork.md",
 ]
 
-# Source patches are added here by the PR that introduces them.
+[[patch]]
+id = "auth-recovery"
+summary = "A 401 on long polling or a request is retried after refreshing the credentials (cookie rotation, tachyon token, config probe); the session is declared logged out only after the refresh is rejected repeatedly over a bounded window"
+paths = [
+  "pkg/libgm/authrecovery.go",
+  "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/cookies.go",
+  "pkg/libgm/client.go",
+  "pkg/libgm/http.go",
+  "pkg/libgm/longpoll.go",
+  "pkg/libgm/session_handler.go",
+  "pkg/libgm/util/paths.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/handlegmessages.go",
+]
+tests = ["pkg/libgm/authrecovery_test.go"]
+upstream = "none"

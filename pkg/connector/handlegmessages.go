@@ -82,7 +82,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		gc.longPollingError = evt.Error
 		gc.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateTransientDisconnect,
-			Error:      GMListenError,
+			Error:      listenErrorCode(evt.Error),
 			Info:       map[string]any{"go_error": evt.Error.Error()},
 		})
 	case *events.ListenRecovered:

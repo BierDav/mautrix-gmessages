@@ -87,6 +87,19 @@ func (s *SessionHandler) postMessage(ctx context.Context, payload proto.Message)
 	_, err := typedHTTPResponse[*gmproto.OutgoingRPCResponse](
 		s.client.makeProtobufHTTPRequestContext(ctx, url, payload, ContentTypePBLite, false),
 	)
+	if isAuthRejection(err) && !errors.Is(err, events.ErrCallerNoPermission) {
+		// Refresh the credentials and retry once. The request was rejected, so it can't have been delivered.
+		// Whether the session is really gone is decided by the long polling loop, not by single requests.
+		if res := s.client.refreshAfterAuthRejection(ctx); res.ok() {
+			if msg, ok := payload.(*gmproto.OutgoingRPCMessage); ok && msg.GetAuth() != nil {
+				msg.Auth.TachyonAuthToken = s.client.AuthData.TachyonAuthToken
+			}
+			zerolog.Ctx(ctx).Debug().Err(err).Msg("Retrying request after refreshing credentials")
+			_, err = typedHTTPResponse[*gmproto.OutgoingRPCResponse](
+				s.client.makeProtobufHTTPRequestContext(ctx, url, payload, ContentTypePBLite, false),
+			)
+		}
+	}
 	if !errors.Is(err, events.ErrCallerNoPermission) {
 		s.permissionDenials.Store(0)
 	} else if s.permissionDenials.Add(1) == permissionDeniedLimit {
