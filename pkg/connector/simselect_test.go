@@ -173,22 +173,128 @@ func TestSelectSIMAmbiguousCarrier(t *testing.T) {
 	assert.Equal(t, "30>20", sel.NoticeKey())
 }
 
-// A SIM without payload can't be sent from, and when no SIM can be, the selection says so.
+// With several SIMs, one without payload can't be sent from, and when no SIM can be, the
+// selection says so.
 func TestSelectSIMUnusable(t *testing.T) {
 	noPayload := card("2", 1, "spusu", "", true)
 	noPayload.SIMData.SIMPayload = nil
-	list := buildSIMList([]*gmproto.SIMCard{noPayload}, nil)
+	otherNoPayload := card("3", 2, "A1", "", true)
+	otherNoPayload.SIMData.SIMPayload = nil
+	list := buildSIMList([]*gmproto.SIMCard{noPayload, otherNoPayload}, nil)
 	assert.False(t, list[0].Active)
+	assert.False(t, list[1].Active)
+	// One with payload: the other one still can't be used
+	mixed := buildSIMList([]*gmproto.SIMCard{noPayload, card("3", 2, "A1", "", false)}, nil)
+	assert.False(t, mixed[0].Active)
 	sel := selectSIM(list, nil, "", "", "2")
 	assert.True(t, sel.NoSIM)
 	assert.Nil(t, sel.Card())
 	assert.Contains(t, sel.SendError(), "not active")
+	assert.True(t, noUsableSIM(list), "phoneHasNoSIM agrees")
 
 	// No conversation default and nothing active
 	sel = selectSIM(list, nil, "", "", "")
 	assert.True(t, sel.NoSIM)
 	assert.False(t, sel.Fallback)
 	assert.Contains(t, sel.SendError(), "No SIM is active")
+}
+
+// The phone's default SMS SIM can't be matched by carrier name exactly, but it's the only SIM left
+// unmatched on both sides: a room without a usable SIM of its own sends from it.
+func TestSelectSIMUnmatchedDefault(t *testing.T) {
+	cards := []*gmproto.SIMCard{
+		card("71", 1, "A1", "+43 664 1111111", true),
+		card("2", 2, "spusu", "", true),
+	}
+	agent := &phoneagent.SIMsEvent{
+		DefaultSMSSub: ptr.Ptr(2),
+		SIMs: []phoneagent.SIM{
+			agentSIM(1, true, "+436641111111", "A1", ""),
+			agentSIM(2, true, "", "Telekom", "Second line"),
+		},
+	}
+	list := buildSIMList(cards, agent)
+	require.Nil(t, list[1].Agent, "carrier names don't match")
+	for _, convDefault := range []string{"40", ""} {
+		sel := selectSIM(list, agent, "", "", convDefault)
+		assert.False(t, sel.NoSIM, convDefault)
+		assert.Equal(t, "2", sel.ParticipantID(), convDefault)
+		assert.Equal(t, simSourceDefault, sel.Source)
+	}
+
+	// Another unmatched active subscription could be Google's unmatched SIM: no guess
+	agent.SIMs = append(agent.SIMs, agentSIM(3, true, "", "Drei", ""))
+	list = buildSIMList(cards, agent)
+	sel := selectSIM(list, agent, "", "", "40")
+	assert.True(t, sel.NoSIM)
+	assert.True(t, sel.Ambiguous)
+	agent.SIMs = agent.SIMs[:2]
+
+	// Two unmatched Google SIMs: no guess
+	cards = append(cards, card("9", 3, "Drei", "", true))
+	list = buildSIMList(cards, agent)
+	sel = selectSIM(list, agent, "", "", "40")
+	assert.True(t, sel.NoSIM)
+	assert.True(t, sel.Ambiguous)
+	assert.Contains(t, sel.SendError(), "doesn't say which")
+}
+
+// The phone reports spusu's carrier as "spusu mobile", Google Messages as "spusu".
+func TestMatchAgentSIMsCarrierPrefix(t *testing.T) {
+	cards := []*gmproto.SIMCard{
+		card("71", 1, "A1", "+43 664 1111111", true),
+		card("2", 2, "spusu", "", true),
+	}
+	agent := &phoneagent.SIMsEvent{
+		DefaultSMSSub: ptr.Ptr(2),
+		SIMs: []phoneagent.SIM{
+			agentSIM(1, true, "+436641111111", "A1", ""),
+			agentSIM(2, true, "", "spusu mobile", ""),
+		},
+	}
+	list := buildSIMList(cards, agent)
+	require.NotNil(t, list[1].Agent)
+	assert.Equal(t, 2, list[1].Agent.Sub)
+	sel := selectSIM(list, agent, "", "", "40")
+	assert.Equal(t, "2", sel.ParticipantID())
+
+	assert.True(t, carrierPrefixMatch("SPUSU", "spusu mobile"))
+	assert.True(t, carrierPrefixMatch("A1 Telekom", "a1"))
+	assert.False(t, carrierPrefixMatch("A1", "A12"), "whole words only")
+	assert.False(t, carrierPrefixMatch("", "spusu"))
+
+	// Two subscriptions that roughly match: neither is picked
+	agent.SIMs = append(agent.SIMs, agentSIM(3, false, "", "Spusu Business", ""))
+	list = buildSIMList(cards, agent)
+	assert.Nil(t, list[1].Agent)
+
+	// An exact name elsewhere wins over a rough match
+	list = buildSIMList([]*gmproto.SIMCard{
+		card("2", 1, "spusu", "", true),
+		card("3", 2, "spusu mobile", "", true),
+	}, &phoneagent.SIMsEvent{SIMs: []phoneagent.SIM{agentSIM(5, true, "", "spusu mobile", "")}})
+	assert.Nil(t, list[0].Agent)
+	require.NotNil(t, list[1].Agent)
+	assert.Equal(t, 5, list[1].Agent.Sub)
+}
+
+// Google lists a SIM without payload (single-SIM phones): the bridge sends like upstream, from
+// that SIM without a payload.
+func TestSelectSIMSingleWithoutPayload(t *testing.T) {
+	only := card("1", 0, "A1", "", true)
+	only.SIMData.SIMPayload = nil
+	list := buildSIMList([]*gmproto.SIMCard{only}, nil)
+	require.True(t, list[0].Active)
+	sel := selectSIM(list, nil, "", "", "1")
+	assert.False(t, sel.NoSIM)
+	assert.Equal(t, "1", sel.ParticipantID())
+	assert.Nil(t, sel.Card().GetSIMData().GetSIMPayload())
+	assert.False(t, noUsableSIM(list))
+
+	// An inactive second SIM doesn't change that
+	list = buildSIMList([]*gmproto.SIMCard{only, card("2", 0, "spusu", "", false)}, nil)
+	list[1].Card.SIMData.SIMPayload = nil
+	assert.Equal(t, "1", selectSIM(list, nil, "", "", "1").ParticipantID())
 }
 
 func TestSelectSIM(t *testing.T) {

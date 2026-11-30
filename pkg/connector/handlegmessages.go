@@ -28,7 +28,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -455,9 +454,8 @@ func mergeSettings(old UserSettings, settings *gmproto.Settings) UserSettings {
 }
 
 func (gc *GMClient) handleSettings(ctx context.Context, settings *gmproto.Settings) {
-	gc.phoneHasNoSIM.Store(!slices.ContainsFunc(settings.SIMCards, func(sim *gmproto.SIMCard) bool {
-		return sim.GetSIMData().GetInt1() != -1
-	}))
+	// The same SIMs count as usable as when choosing the SIM to send from
+	gc.phoneHasNoSIM.Store(noUsableSIM(buildSIMList(settings.SIMCards, gc.agentSIMs())))
 	if settings.SIMCards == nil {
 		return
 	}
