@@ -18,6 +18,7 @@ package connector
 
 import (
 	_ "embed"
+	"fmt"
 	"strings"
 	"text/template"
 	"time"
@@ -46,8 +47,22 @@ type Config struct {
 	DataReceiveCheckInterval time.Duration    `yaml:"data_receive_check_interval"`
 	HackyStallDetect         bool             `yaml:"hacky_stall_detect"`
 
+	BridgeTombstones TombstoneMode    `yaml:"bridge_tombstones"`
+	SIMInTopic       bool             `yaml:"sim_in_topic"`
+	SplitDMsBySIM    bool             `yaml:"split_dms_by_sim"`
+	PhoneAgent       PhoneAgentConfig `yaml:"phone_agent"`
+
 	displaynameTemplate *template.Template `yaml:"-"`
 }
+
+// TombstoneMode decides which tombstones (conversation events like protocol switches) are bridged.
+type TombstoneMode string
+
+const (
+	TombstoneModeAll      TombstoneMode = "all"
+	TombstoneModeProtocol TombstoneMode = "protocol"
+	TombstoneModeNone     TombstoneMode = "none"
+)
 
 type umConfig Config
 
@@ -61,7 +76,26 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error {
 	if err != nil {
 		return err
 	}
+	switch c.BridgeTombstones {
+	case "":
+		c.BridgeTombstones = TombstoneModeAll
+	case TombstoneModeAll, TombstoneModeProtocol, TombstoneModeNone:
+	default:
+		return fmt.Errorf("invalid bridge_tombstones value %q (expected all, protocol or none)", c.BridgeTombstones)
+	}
 	return nil
+}
+
+// PhoneAgentConfig configures the optional link to an agent on the phone (Prism) over ntfy.
+// See docs/sims-and-phone-agent.md for the message contract.
+type PhoneAgentConfig struct {
+	Enabled            bool   `yaml:"enabled"`
+	NtfyURL            string `yaml:"ntfy_url"`
+	ReadTopic          string `yaml:"read_topic"`
+	WriteTopic         string `yaml:"write_topic"`
+	Token              string `yaml:"token"`
+	Phone              string `yaml:"phone"`
+	DefaultCountryCode string `yaml:"default_country_code"`
 }
 
 type DisplaynameTemplateArgs struct {
@@ -95,4 +129,14 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Int, "alert_timeout_count")
 	helper.Copy(up.Str|up.Int, "data_receive_check_interval")
 	helper.Copy(up.Bool, "hacky_stall_detect")
+	helper.Copy(up.Str, "bridge_tombstones")
+	helper.Copy(up.Bool, "sim_in_topic")
+	helper.Copy(up.Bool, "split_dms_by_sim")
+	helper.Copy(up.Bool, "phone_agent", "enabled")
+	helper.Copy(up.Str, "phone_agent", "ntfy_url")
+	helper.Copy(up.Str, "phone_agent", "read_topic")
+	helper.Copy(up.Str, "phone_agent", "write_topic")
+	helper.Copy(up.Str|up.Null, "phone_agent", "token")
+	helper.Copy(up.Str|up.Null, "phone_agent", "phone")
+	helper.Copy(up.Str|up.Null, "phone_agent", "default_country_code")
 }
