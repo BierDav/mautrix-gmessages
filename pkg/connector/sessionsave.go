@@ -18,32 +18,91 @@ package connector
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
 // sessionSaveDelay coalesces bursts of cookie updates (Google may set cookies on many responses in a row)
-// into one database write.
-const sessionSaveDelay = 5 * time.Second
+// into one database write. It's a variable so that tests can shorten it.
+var sessionSaveDelay = 5 * time.Second
 
-// scheduleSessionSave saves the login (which holds the session's cookies and tokens) shortly, so that a
-// restart never resumes with stale credentials.
-func (gc *GMClient) scheduleSessionSave(reason string) {
-	if !gc.sessionSavePending.CompareAndSwap(false, true) {
-		return
-	}
-	time.AfterFunc(sessionSaveDelay, func() {
-		// Clear the flag first, so that an update arriving during the save schedules another one.
-		if gc.sessionSavePending.Swap(false) {
-			gc.saveSession(gc.Main.br.BackgroundCtx, reason)
-		}
-	})
+// sessionSaver saves the login when libgm changes the credentials (new cookies, a refreshed token), so that a
+// restart never resumes with stale credentials. Once stopped (on disconnect, logout and when the session is
+// invalidated) it saves nothing until it's started again by Connect, and stop waits for a save in progress,
+// so a late event can't write credentials back after the bridge dropped them.
+type sessionSaver struct {
+	lock    sync.Mutex
+	timer   *time.Timer
+	stopped bool
 }
 
-// flushSessionSave saves the login now if a save is pending.
-func (gc *GMClient) flushSessionSave() {
-	if gc.sessionSavePending.Swap(false) {
-		gc.saveSession(context.Background(), "flush on disconnect")
+type saveFunc func(ctx context.Context, reason string)
+
+// schedule saves after sessionSaveDelay unless a save is already scheduled.
+func (s *sessionSaver) schedule(ctx context.Context, reason string, save saveFunc) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.stopped || s.timer != nil {
+		return
 	}
+	var timer *time.Timer
+	// The callback takes the lock first, so it can't run before timer is assigned below.
+	timer = time.AfterFunc(sessionSaveDelay, func() {
+		s.lock.Lock()
+		defer s.lock.Unlock()
+		if s.timer != timer {
+			// Stopped (and flushed) in the meantime.
+			return
+		}
+		s.timer = nil
+		save(ctx, reason)
+	})
+	s.timer = timer
+}
+
+// saveNow saves at once unless the saver is stopped.
+func (s *sessionSaver) saveNow(ctx context.Context, reason string, save saveFunc) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if !s.stopped {
+		save(ctx, reason)
+	}
+}
+
+// stop saves a scheduled save now and then stops saving until start.
+func (s *sessionSaver) stop(save saveFunc) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.stopped {
+		return
+	}
+	s.stopped = true
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+		save(context.Background(), "flush on disconnect")
+	}
+}
+
+func (s *sessionSaver) start() {
+	s.lock.Lock()
+	s.stopped = false
+	s.lock.Unlock()
+}
+
+// scheduleSessionSave saves the login (which holds the session's cookies and tokens) shortly.
+func (gc *GMClient) scheduleSessionSave(reason string) {
+	gc.sessionSave.schedule(gc.Main.br.BackgroundCtx, reason, gc.saveSession)
+}
+
+// saveSessionNow saves the login now, unless the client was disconnected.
+func (gc *GMClient) saveSessionNow(ctx context.Context, reason string) {
+	gc.sessionSave.saveNow(ctx, reason, gc.saveSession)
+}
+
+// stopSessionSave saves the login now if a save is pending, and saves nothing more until Connect.
+func (gc *GMClient) stopSessionSave() {
+	gc.sessionSave.stop(gc.saveSession)
 }
 
 func (gc *GMClient) saveSession(ctx context.Context, reason string) {
