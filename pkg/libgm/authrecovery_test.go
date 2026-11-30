@@ -191,12 +191,22 @@ func respondUnauthorized(req *http.Request) *http.Response {
 	return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidCredentialsBody)
 }
 
-// respondOpenStream returns an open long polling stream that stays open until the request is cancelled or
-// the client closes it.
+// heartbeatMessage is a long polling stream message.
+var heartbeatMessage = func() []byte {
+	data, err := pblite.Marshal(&gmproto.LongPollingPayload{Heartbeat: &gmproto.EmptyArr{}})
+	if err != nil {
+		panic(err)
+	}
+	return data
+}()
+
+// respondOpenStream returns an open long polling stream that sends a heartbeat and then stays open until the
+// request is cancelled or the client closes it.
 func respondOpenStream(req *http.Request) *http.Response {
 	pr, pw := io.Pipe()
 	go func() {
 		_, _ = pw.Write([]byte("[["))
+		_, _ = pw.Write(heartbeatMessage)
 		<-req.Context().Done()
 		_ = pw.CloseWithError(req.Context().Err())
 	}()
@@ -354,9 +364,9 @@ func TestLongPollRecoversFromOne401(t *testing.T) {
 	if got := string(cli.AuthData.TachyonAuthToken); got != "new-token" {
 		t.Errorf("tachyon token %q, want the refreshed one", got)
 	}
-	cli.AuthData.CookiesLock.RLock()
+	cli.AuthData.lock.RLock()
 	psidts := cli.AuthData.Cookies["__Secure-1PSIDTS"]
-	cli.AuthData.CookiesLock.RUnlock()
+	cli.AuthData.lock.RUnlock()
 	if psidts != "new-psidts" {
 		t.Errorf("__Secure-1PSIDTS %q, want the rotated one", psidts)
 	}

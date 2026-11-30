@@ -32,12 +32,13 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 	c.AuthData.AddCookiesToRequest(req)
 	// The SAPISIDHASH that AddCookiesToRequest adds is for the Messages origin.
 	req.Header.Del("Authorization")
+	gen := c.sessionGen.Load()
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
 	body := tryReadBody(resp.Body)
-	c.updateCookiesFromResponse(resp)
+	c.updateCookiesFromResponse(gen, resp)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return events.HTTPError{Action: "rotating cookies", Resp: resp, Body: body}
 	}
@@ -45,9 +46,12 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 }
 
 // updateCookiesFromResponse merges the response's Set-Cookie headers into the auth data and, if a cookie
-// changed, sends a CookiesUpdated event so that the new cookies are persisted.
-func (c *Client) updateCookiesFromResponse(resp *http.Response) {
-	if changed := c.AuthData.UpdateCookiesFromResponse(resp); len(changed) > 0 {
+// changed, sends a CookiesUpdated event so that the new cookies are persisted. gen is the session generation
+// the request was sent in: if the client was disconnected since, the cookies are ignored.
+func (c *Client) updateCookiesFromResponse(gen uint64, resp *http.Response) {
+	var changed []string
+	c.mutateAuthData(gen, func(ad *AuthData) { changed = ad.updateCookiesFromResponseLocked(resp) })
+	if len(changed) > 0 {
 		c.Logger.Debug().Strs("cookie_names", changed).Msg("Google updated session cookies")
 		c.triggerEvent(&events.CookiesUpdated{Names: changed})
 	}

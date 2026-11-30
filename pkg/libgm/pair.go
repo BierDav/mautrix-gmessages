@@ -20,7 +20,7 @@ func (c *Client) StartLogin(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	c.updateTachyonAuthToken(registered.GetAuthKeyData())
+	c.updateTachyonAuthToken(c.sessionGen.Load(), registered.GetAuthKeyData())
 	go c.doLongPoll(ctx, false, false, nil)
 	qr, err := c.GenerateQRCodeData(registered.GetPairingKey())
 	if err != nil {
@@ -58,9 +58,12 @@ func (c *Client) handlePairingEvent(msg *IncomingRPCMessage) {
 }
 
 func (c *Client) completePairing(data *gmproto.PairedData) {
-	c.updateTachyonAuthToken(data.GetTokenData())
-	c.AuthData.Mobile = data.Mobile
-	c.AuthData.Browser = data.Browser
+	gen := c.sessionGen.Load()
+	c.updateTachyonAuthToken(gen, data.GetTokenData())
+	c.mutateAuthData(gen, func(ad *AuthData) {
+		ad.Mobile = data.Mobile
+		ad.Browser = data.Browser
+	})
 
 	if cb := c.PairCallback.Load(); cb != nil {
 		(*cb)(data)
@@ -119,7 +122,7 @@ func (c *Client) RefreshPhoneRelay() (string, error) {
 		AuthMessage: &gmproto.AuthMessage{
 			RequestID:        uuid.NewString(),
 			Network:          util.QRNetwork,
-			TachyonAuthToken: c.AuthData.TachyonAuthToken,
+			TachyonAuthToken: c.AuthData.tachyonToken(),
 			ConfigVersion:    util.ConfigMessage,
 		},
 	}
@@ -140,7 +143,7 @@ func (c *Client) GetWebEncryptionKey() (*gmproto.WebEncryptionKeyResponse, error
 	payload := &gmproto.AuthenticationContainer{
 		AuthMessage: &gmproto.AuthMessage{
 			RequestID:        uuid.NewString(),
-			TachyonAuthToken: c.AuthData.TachyonAuthToken,
+			TachyonAuthToken: c.AuthData.tachyonToken(),
 			ConfigVersion:    util.ConfigMessage,
 		},
 	}
@@ -152,16 +155,18 @@ func (c *Client) GetWebEncryptionKey() (*gmproto.WebEncryptionKeyResponse, error
 func (c *Client) UnpairBugle() (*gmproto.RevokeRelayPairingResponse, error) {
 	if c == nil {
 		return nil, ErrClientIsNil
-	} else if c.AuthData.TachyonAuthToken == nil || c.AuthData.Browser == nil {
+	}
+	browser, token, _ := c.AuthData.tachyonState()
+	if token == nil || browser == nil {
 		return nil, nil
 	}
 	payload := &gmproto.RevokeRelayPairingRequest{
 		AuthMessage: &gmproto.AuthMessage{
 			RequestID:        uuid.NewString(),
-			TachyonAuthToken: c.AuthData.TachyonAuthToken,
+			TachyonAuthToken: c.AuthData.tachyonToken(),
 			ConfigVersion:    util.ConfigMessage,
 		},
-		Browser: c.AuthData.Browser,
+		Browser: browser,
 	}
 	return typedHTTPResponse[*gmproto.RevokeRelayPairingResponse](
 		c.makeProtobufHTTPRequest(util.RevokeRelayPairingURL, payload, ContentTypeProtobuf),

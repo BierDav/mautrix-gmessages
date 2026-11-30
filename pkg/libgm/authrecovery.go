@@ -17,6 +17,16 @@ import (
 // refreshes its credentials and retries. It's sent in a ListenTemporaryError event.
 var ErrAuthRecovering = errors.New("google rejected the credentials, refreshing them and retrying")
 
+// ErrAuthRecoveryExhausted wraps the last error when Google kept rejecting the credentials and the refreshes
+// for longer than the bounded recovery allows. It's sent in a ListenFatalError event and means the session
+// is logged out: the cookies (or, without a Google account, the pairing) need to be replaced.
+var ErrAuthRecoveryExhausted = errors.New("google kept rejecting the credentials, the session is logged out")
+
+// ErrNoEmailInConfig means that Google's config for a Google account session had no account email, which
+// happens when the cookies are signed out. It's checked with the bounded recovery before the client gives up
+// (wrapped in ErrAuthRecoveryExhausted).
+var ErrNoEmailInConfig = errors.New("no account email in config")
+
 // How the client reacts to Google rejecting its credentials (HTTP 401/403 or the "invalid authentication
 // credentials" error). A single rejection is not proof that the session is gone: Google sometimes rejects a
 // request while it rotates the cookies of the session they came from. So the client refreshes what it can
@@ -118,8 +128,12 @@ func isAuthRejection(err error) bool {
 // rotate the session cookies (best effort), forces a tachyon token refresh, and for Google accounts checks
 // that the cookies are still signed in to an account. Concurrent and closely spaced calls share one refresh.
 func (c *Client) refreshAfterAuthRejection(ctx context.Context) authRefreshResult {
-	c.authRefreshLock.Lock()
-	defer c.authRefreshLock.Unlock()
+	select {
+	case c.authRefreshSem <- struct{}{}:
+	case <-ctx.Done():
+		return authRefreshResult{err: ctx.Err()}
+	}
+	defer func() { <-c.authRefreshSem }()
 	if !c.lastAuthRefresh.IsZero() && time.Since(c.lastAuthRefresh) < minAuthRefreshInterval {
 		res := c.lastAuthRefreshResult
 		res.cached = true
@@ -153,17 +167,19 @@ func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefre
 		return
 	}
 	if c.AuthData.IsGoogleAccount() {
-		if err := c.FetchConfig(ctx); err != nil {
+		// fetchConfig rather than FetchConfig: this can run concurrently with users of c.Config.
+		if config, err := c.fetchConfig(ctx); err != nil {
 			res.rejected = isAuthRejection(err)
 			res.err = err
 			log.Warn().Err(err).Bool("rejected", res.rejected).Msg("Failed to fetch config after an authentication error")
 			return
-		} else if c.Config.GetDeviceInfo().GetEmail() == "" {
+		} else if config.GetDeviceInfo().GetEmail() == "" {
 			res.rejected = true
-			res.err = fmt.Errorf("no account email in config")
+			res.err = ErrNoEmailInConfig
 			log.Warn().Msg("Config has no account email after an authentication error, the cookies may be signed out")
 			return
 		}
+		c.verifyAccount.Store(false)
 	}
 	log.Info().Msg("Refreshed credentials after an authentication error")
 	return
@@ -171,10 +187,15 @@ func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefre
 
 // handleListenAuthFailure handles Google rejecting the long polling request or its token refresh. It
 // refreshes the credentials and returns true after waiting out the backoff if the long polling loop should
-// retry, or false if it should stop (after sending ListenFatalError if the session is gone).
-func (c *Client) handleListenAuthFailure(ctx context.Context, loggedIn, background bool, cause error) bool {
+// retry, or false if it should stop (after sending ListenFatalError if the session is gone). listenID is the
+// loop's ID: once the loop was stopped (e.g. by Disconnect), it returns false without sending events.
+func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, loggedIn, background bool, cause error) bool {
 	log := zerolog.Ctx(ctx)
 	res := c.refreshAfterAuthRejection(ctx)
+	if c.listenID.Load() != listenID {
+		log.Debug().Msg("Long polling was stopped while refreshing credentials")
+		return false
+	}
 	if res.fatal != nil {
 		log.Err(res.fatal).Msg("Pairing is gone, not retrying")
 		if loggedIn {
@@ -193,7 +214,7 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, loggedIn, backgrou
 			Time("first_failure", firstFailure).
 			Msg("Google kept rejecting the credentials, giving up")
 		if loggedIn {
-			c.triggerEvent(&events.ListenFatalError{Error: cause})
+			c.triggerEvent(&events.ListenFatalError{Error: fmt.Errorf("%w: %w", ErrAuthRecoveryExhausted, cause)})
 		}
 		return false
 	}
@@ -212,7 +233,7 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, loggedIn, backgrou
 	}
 	select {
 	case <-time.After(backoff):
-		return true
+		return c.listenID.Load() == listenID
 	case <-ctx.Done():
 		return false
 	}

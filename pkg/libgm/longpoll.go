@@ -486,10 +486,13 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 	for c.listenID.Load() == listenID {
 		err := c.refreshAuthTokenOpts(ctx, nil, false)
 		if err != nil {
-			if isFatalRefreshError(err) {
+			if errors.Is(err, ErrClientDisconnected) || c.listenID.Load() != listenID {
+				log.Debug().Err(err).Msg("Long polling was stopped while refreshing auth token")
+				return true
+			} else if isFatalRefreshError(err) {
 				log.Err(err).Msg("Error refreshing auth token")
 				errorCount++
-				if c.handleListenAuthFailure(ctx, loggedIn, background, fmt.Errorf("failed to refresh auth token: %w", err)) {
+				if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, fmt.Errorf("failed to refresh auth token: %w", err)) {
 					continue
 				}
 				return false
@@ -509,11 +512,22 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 			time.Sleep(time.Duration(sleepSeconds) * time.Second)
 			continue
 		}
+		if loggedIn && !background && c.verifyAccount.Load() {
+			// Connected with a config that had no account email, which happens when the cookies were signed
+			// out. Confirm the session with the bounded recovery (whose config check clears the flag) instead
+			// of either dropping the cookies over one response or polling with signed-out cookies.
+			log.Warn().Msg("Config had no account email, checking the session before polling")
+			errorCount++
+			if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, ErrNoEmailInConfig) {
+				continue
+			}
+			return false
+		}
 		log.Trace().Msg("Starting new long-polling request")
 		payload := &gmproto.ReceiveMessagesRequest{
 			Auth: &gmproto.AuthMessage{
 				RequestID:        listenReqID,
-				TachyonAuthToken: c.AuthData.TachyonAuthToken,
+				TachyonAuthToken: c.AuthData.tachyonToken(),
 				Network:          c.AuthData.AuthNetwork(),
 				ConfigVersion:    util.ConfigMessage,
 			},
@@ -552,7 +566,7 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 				Bytes("resp_body", body).
 				Msg("Error making listen request")
 			errorCount++
-			if c.handleListenAuthFailure(ctx, loggedIn, background, events.HTTPError{Action: "polling", Resp: resp, Body: body}) {
+			if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, events.HTTPError{Action: "polling", Resp: resp, Body: body}) {
 				continue
 			}
 			return false
@@ -584,15 +598,6 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 			_ = resp.Body.Close()
 			return true
 		}
-		if c.authFailures.reset() {
-			log.Info().Msg("Long polling accepted the credentials again")
-		}
-		if errorCount > 0 {
-			errorCount = 0
-			if loggedIn {
-				c.triggerEvent(&events.ListenRecovered{})
-			}
-		}
 		log.Debug().Int("statusCode", resp.StatusCode).Msg("Long polling opened")
 		c.longPollingConn.Store(&resp.Body)
 		if loggedIn && !disconnectedAt.IsZero() && time.Since(disconnectedAt) > longPollGapCatchUp {
@@ -606,18 +611,61 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 			go onFirstConnect()
 			onFirstConnect = nil
 		}
-		cleanClose := c.readLongPoll(&log, resp.Body, background, cancel)
+		// A 200 response is only proof that the credentials work once it turned out to be a long polling
+		// stream, so the error counters are reset then rather than on the status code.
+		streamValid := false
+		onValid := func() {
+			streamValid = true
+			if c.authFailures.reset() {
+				log.Info().Msg("Long polling accepted the credentials again")
+			}
+			if errorCount > 0 {
+				errorCount = 0
+				if loggedIn {
+					c.triggerEvent(&events.ListenRecovered{})
+				}
+			}
+		}
+		cleanClose := c.readLongPoll(&log, resp.Body, background, cancel, onValid)
 		cancel()
 		c.longPollingConn.Store(nil)
 		if background {
 			return cleanClose
 		}
 		disconnectedAt = time.Now()
+		if !streamValid && c.listenID.Load() == listenID {
+			// Not a long polling stream (e.g. a sign-in page, or a stream that broke before its first message):
+			// back off like after any other error instead of polling again at once. It doesn't count as an
+			// auth failure, but it doesn't reset them either, so rejections in between still add up.
+			errorCount++
+			sleep := time.Duration(errorCount+1) * invalidStreamBackoff
+			if loggedIn {
+				c.triggerEvent(&events.ListenTemporaryError{Error: fmt.Errorf("%w (status %d)", errInvalidLongPollStream, resp.StatusCode)})
+			}
+			log.Warn().
+				Int("status_code", resp.StatusCode).
+				Str("content_type", resp.Header.Get("Content-Type")).
+				Stringer("retry_in", sleep).
+				Msg("Long polling response wasn't a valid stream, retrying in a while")
+			select {
+			case <-time.After(sleep):
+			case <-ctx.Done():
+				return false
+			}
+		}
 	}
 	return true
 }
 
-func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background bool, cancel context.CancelFunc) bool {
+var errInvalidLongPollStream = errors.New("long polling response wasn't a valid stream")
+
+// invalidStreamBackoff times (the number of errors in a row + 1) is the wait after a response that wasn't a
+// valid long polling stream. It's a variable so that tests can shorten it.
+var invalidStreamBackoff = 5 * time.Second
+
+// readLongPoll reads a long polling stream until it ends. onValid is called once, when the stream turned
+// out to be valid: after the first message or after an empty stream's end marker.
+func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background bool, cancel context.CancelFunc, onValid func()) bool {
 	defer rc.Close()
 	c.disconnecting.Store(false)
 	reader := bufio.NewReader(rc)
@@ -671,6 +719,15 @@ func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background 
 		}()
 	}
 	var expectEOF bool
+	validated := false
+	markValid := func() {
+		if !validated {
+			validated = true
+			if onValid != nil {
+				onValid()
+			}
+		}
+	}
 	for {
 		lastReadStart = time.Now()
 		n, err = reader.Read(buf)
@@ -693,6 +750,7 @@ func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background 
 			if len(chunk) == 2 && string(chunk) == "]]" {
 				log.Trace().Msg("Got stream end marker")
 				expectEOF = true
+				markValid()
 				continue
 			}
 			chunk = bytes.TrimPrefix(chunk, []byte{','})
@@ -710,6 +768,7 @@ func (c *Client) readLongPoll(log *zerolog.Logger, rc io.ReadCloser, background 
 			log.Err(err).Msg("Error deserializing pblite message")
 			continue
 		}
+		markValid()
 		switch {
 		case msg.GetData() != nil:
 			c.HandleRPCMsg(msg.GetData())
