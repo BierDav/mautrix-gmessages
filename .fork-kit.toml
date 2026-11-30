@@ -1,0 +1,23 @@
+# fork-kit (https://github.com/BierDav/fork-kit) keeps this fork merged with
+# upstream main through one sync pull request. See docs/fork.md.
+# The sync runs centrally (BierDav/fork-kit, sync-forks.yml); this repository
+# holds no App key and runs only the guard (.github/workflows/fork-kit.yml).
+
+[upstream]
+url = "https://github.com/mautrix/gmessages.git"
+# Upstream tags rarely (v0.YYMM.0) and production ran main HEAD before the
+# fork existed, so the fork follows main.
+track = "branch:main"
+
+[fork]
+branch = "patched"
+
+[ledger]
+ignore = [
+  ".fork-kit.toml",
+  ".github/workflows/fork-kit.yml",
+  ".github/workflows/fork-release.yml",
+  "docs/fork.md",
+]
+
+# Source patches are added here by the PR that introduces them.
