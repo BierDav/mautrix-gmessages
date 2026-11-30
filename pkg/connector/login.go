@@ -309,7 +309,7 @@ func (gl *GoogleLoginProcess) doOverrideLogin(ctx context.Context, cookies map[s
 			Str("old_login", meta.Session.Mobile.GetSourceID()).
 			Str("new_login", cli.Client.Config.GetDeviceInfo().GetEmail()).
 			Msg("Reauthenticated with wrong account")
-	} else if err = cli.Client.Connect(bgCtx); err != nil {
+	} else if err = cli.connectAfterRelogin(bgCtx); err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to reconnect existing client after Google relogin")
 	} else {
 		err = gl.Override.Save(ctx)
@@ -328,6 +328,15 @@ func (gl *GoogleLoginProcess) doOverrideLogin(ctx context.Context, cookies map[s
 	}
 	meta.Session.SetCookies(nil)
 	return nil, nil
+}
+
+// connectAfterRelogin connects the existing libgm client after new cookies were set. Unlike Connect, it fails
+// at once if Google rejects the credentials, so the login can report it. Like Connect, it resumes saving the
+// credentials, which stopped when the session was invalidated. The caller saves the login right after, which
+// covers credentials that changed before the saver started.
+func (gc *GMClient) connectAfterRelogin(ctx context.Context) error {
+	gc.resetPushStream()
+	return gc.sessionSave.startAfter(func() error { return gc.Client.Connect(ctx) })
 }
 
 func (gl *GoogleLoginProcess) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
