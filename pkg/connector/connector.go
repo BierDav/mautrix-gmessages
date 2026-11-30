@@ -19,10 +19,12 @@ package connector
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"maunium.net/go/mautrix/bridgev2"
 
 	"go.mau.fi/mautrix-gmessages/pkg/connector/gmdb"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 	"go.mau.fi/mautrix-gmessages/pkg/phoneagent"
@@ -34,6 +36,17 @@ type GMConnector struct {
 	Config Config
 
 	phoneAgent *phoneagent.Agent
+
+	// loginLocks holds a *sync.Mutex per login ID, see loginLock.
+	loginLocks sync.Map
+	// testHooks replaces network calls in tests.
+	testHooks *testHooks
+}
+
+type testHooks struct {
+	probeSIMs func(ctx context.Context, session *libgm.AuthData) ([]*gmproto.SIMCard, error)
+	unpair    func(session *libgm.AuthData)
+	connect   func(gc *GMClient)
 }
 
 var _ bridgev2.NetworkConnector = (*GMConnector)(nil)

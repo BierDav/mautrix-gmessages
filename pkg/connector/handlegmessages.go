@@ -491,7 +491,7 @@ func (gc *GMClient) handleSettings(ctx context.Context, settings *gmproto.Settin
 			Any("sims", gc.Meta.GetSIMs()).
 			Any("rcs_settings", gc.Meta.Settings).
 			Msg("Settings changed, saving")
-		err := gc.UserLogin.Save(ctx)
+		err := gc.saveLogin(ctx)
 		if err != nil {
 			log.Err(err).Msg("Failed to save SIM details")
 		}
@@ -510,8 +510,12 @@ func (gc *GMClient) invalidateSessionIfCredentialError(ctx context.Context, err 
 	var httpErr events.HTTPError
 	switch {
 	case errors.Is(err, libgm.ErrAuthRecoveryExhausted):
-		state.Error = authRecoveryExhaustedCode(err, gc.Meta.Session.IsGoogleAccount())
-		go gc.invalidateSession(ctx, state, false, true)
+		googleAccount := gc.Meta.Session.IsGoogleAccount()
+		state.Error = authRecoveryExhaustedCode(err, googleAccount)
+		// A Google account session needs new cookies and can keep its pairing. A QR pairing has no cookies:
+		// Google rejected the pairing itself, so drop it, or the session would still look logged in and retry
+		// the rejected pairing after a restart. The phone identity in the login metadata stays for re-login.
+		go gc.invalidateSession(ctx, state, !googleAccount, googleAccount)
 	case errors.Is(err, events.ErrRequestedEntityNotFound):
 		state.Error = GMUnpaired404
 		go gc.invalidateSession(ctx, state, true, false)
@@ -551,7 +555,7 @@ func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeSt
 		state.Error = GMNotLoggedInCanReauth
 	}
 	// Disconnect first, so that a request still in flight can't bring back the credentials dropped below.
-	gc.Disconnect()
+	gc.disconnect()
 	if deletePairing && deleteCookies {
 		gc.Meta.Session = nil
 	} else if deletePairing {
@@ -561,7 +565,7 @@ func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeSt
 	} else {
 		panic(fmt.Errorf("invalid invalidateSession call with both deletePairing and deleteCookies set to false"))
 	}
-	err := gc.UserLogin.Save(ctx)
+	err := gc.saveLogin(ctx)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to save user login after invalidating session")
 	}
@@ -584,9 +588,9 @@ func (gc *GMClient) checkPairedPhone() {
 		return
 	}
 	log := gc.UserLogin.Log.With().Str("action", "check paired phone").Logger()
-	ctx := log.WithContext(gc.Main.br.BackgroundCtx)
+	ctx := log.WithContext(gc.sessionContext())
 	gc.Meta.PhoneCheckedAt = jsontime.UnixNow()
-	if err := gc.UserLogin.Save(ctx); err != nil {
+	if err := gc.saveLogin(ctx); err != nil {
 		log.Err(err).Msg("Failed to save paired phone check time")
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 1*time.Minute)
@@ -626,7 +630,7 @@ func (gc *GMClient) hackyResetActive() {
 		if !gc.ready && gc.PhoneResponding && gc.Client != nil {
 			gc.UserLogin.Log.Warn().Msg("Client is still not ready, reconnecting")
 			gc.ResetClient()
-			gc.Connect(gc.UserLogin.Log.WithContext(context.TODO()))
+			gc.reconnect(gc.UserLogin.Log.WithContext(context.TODO()))
 		}
 	}
 }

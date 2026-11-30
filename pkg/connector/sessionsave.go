@@ -115,7 +115,7 @@ func (gc *GMClient) stopSessionSave() {
 
 func (gc *GMClient) saveSession(ctx context.Context, reason string) {
 	log := gc.UserLogin.Log.With().Str("action", "save session").Str("reason", reason).Logger()
-	if err := gc.UserLogin.Save(log.WithContext(ctx)); err != nil {
+	if err := gc.saveLogin(log.WithContext(ctx)); err != nil {
 		log.Err(err).Msg("Failed to save session")
 	} else {
 		log.Debug().Msg("Saved session")
