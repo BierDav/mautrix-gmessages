@@ -63,3 +63,43 @@ func TestDecideSplitDMDedup(t *testing.T) {
 	other := &gmdb.DirectConversation{PhoneNumber: dmDedupKey("+4366099999", "2", true), PortalID: "a"}
 	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "71", true), rowB, other, currentSIM))
 }
+
+func TestSplitDMSharedKey(t *testing.T) {
+	const number = "+4366012345"
+	key := splitDMSharedKey(dmDedupKey(number, "71", true), "x")
+	assert.Equal(t, "+4366012345|sim:71|conv:x", key)
+	gotNumber, gotSIM := splitDMDedupKey(key)
+	assert.Equal(t, number, gotNumber)
+	assert.Equal(t, "71", gotSIM)
+}
+
+// After a restart the conversation info cache is empty until the list sync reaches a
+// conversation. X moved from SIM 2 to 71 and still has a row under its SIM 2 key; a newer
+// conversation Z on SIM 2 syncs before X. X's saved SIM says it moved, so Z must not take over
+// X's room.
+func TestDecideSplitDMDedupAfterRestart(t *testing.T) {
+	const number = "+4366012345"
+	rowX := &gmdb.DirectConversation{PhoneNumber: dmDedupKey(number, "2", true), PortalID: "x"}
+	emptyCache := func(networkid.PortalID) (string, bool) { return "", false }
+	persisted := map[networkid.PortalID]string{"x": "71"}
+	fromPortal := func(id networkid.PortalID) (string, bool) {
+		sim, ok := persisted[id]
+		return sim, ok
+	}
+	currentSIM := firstKnownSIM(emptyCache, fromPortal)
+	assert.Equal(t, splitDMDedupNoRow, decideSplitDMDedup(dmDedupKey(number, "2", true), rowX, nil, currentSIM))
+
+	// The cache wins over the saved SIM once it knows the conversation
+	cache := func(id networkid.PortalID) (string, bool) { return "2", id == "x" }
+	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "2", true), rowX, nil, firstKnownSIM(cache, fromPortal)))
+
+	// X kept its room on SIM 71, where Y has the key: its row is re-keyed to a key of its own,
+	// which says SIM 71, so Z on SIM 2 doesn't find X's row at all
+	rowY := &gmdb.DirectConversation{PhoneNumber: dmDedupKey(number, "71", true), PortalID: "y"}
+	assert.Equal(t, splitDMDedupKeepRows, decideSplitDMDedup(dmDedupKey(number, "71", true), rowY, rowX, currentSIM))
+	rowX.PhoneNumber = splitDMSharedKey(dmDedupKey(number, "71", true), "x")
+	assert.Equal(t, splitDMDedupKeepRows, decideSplitDMDedup(dmDedupKey(number, "71", true), rowY, rowX, currentSIM), "stays keyed")
+	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "2", true), nil, nil, currentSIM))
+	// Once Y has moved on, X takes the plain key again
+	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "71", true), nil, rowX, currentSIM))
+}
