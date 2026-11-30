@@ -69,7 +69,8 @@ const (
 	// authFailureRefreshRejected: Google rejected the refresh too (401/403, or a config without account email).
 	// It counts toward both give-up rules.
 	authFailureRefreshRejected
-	// authFailureCookieRejected: a 401 with SESSION_COOKIE_INVALID and a 401/403 from credential recovery.
+	// authFailureCookieRejected: a 401 with SESSION_COOKIE_INVALID, and the recovery in the same check was
+	// rejected conclusively (see authRefreshResult.conclusive).
 	authFailureCookieRejected
 	// authFailureUnconfirmed: the check couldn't reach a verdict (a network error, a 5xx, or nothing new since
 	// the last check). It only lengthens the backoff: it neither spends the give-up budget nor starts the
@@ -87,6 +88,8 @@ type authFailureTracker struct {
 	unconfirmed          int
 	firstFailure         time.Time
 	firstCookieRejection time.Time
+	// cookieVersion is the AuthData cookie version when firstCookieRejection was set.
+	cookieVersion uint64
 	// verifyAccount is set when the session was connected with a config that had no account email. The long
 	// polling loop then confirms the session with the bounded auth recovery before it polls.
 	verifyAccount bool
@@ -117,6 +120,10 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 			(t.failures >= authGiveUpRejections && elapsed >= authGiveUpWindow)
 	}
 	backoff = authRetryBackoff[min(t.failures+t.unconfirmed, len(authRetryBackoff))-1]
+	if kind == authFailureRejected {
+		// The recovery worked, so the cookies weren't rejected conclusively: start the confirmation over.
+		t.firstCookieRejection = time.Time{}
+	}
 	if kind == authFailureCookieRejected {
 		if t.firstCookieRejection.IsZero() {
 			t.firstCookieRejection = now
@@ -158,6 +165,24 @@ func (t *authFailureTracker) resetSession(verifyAccount bool) {
 	t.epoch++
 }
 
+// cookiesSeen starts the cookie rejection confirmation over if the cookies changed since it started: a
+// rejection only confirms an earlier one when both were about the same cookies.
+func (t *authFailureTracker) cookiesSeen(epoch, version uint64) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	if epoch == t.epoch && version != t.cookieVersion {
+		t.cookieVersion = version
+		t.firstCookieRejection = time.Time{}
+	}
+}
+
+// cookieConfirmationPending reports whether a cookie rejection is waiting to be confirmed.
+func (t *authFailureTracker) cookieConfirmationPending() bool {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	return !t.firstCookieRejection.IsZero()
+}
+
 func (t *authFailureTracker) currentEpoch() uint64 {
 	t.lock.Lock()
 	defer t.lock.Unlock()
@@ -189,8 +214,13 @@ func (t *authFailureTracker) snapshot() (failures, rejections int, firstFailure 
 type authRefreshResult struct {
 	// rejected is set when Google rejected the refreshed credentials themselves.
 	rejected bool
-	// httpRejected records a 401/403 from rotation or token refresh.
-	httpRejected bool
+	// conclusive is set when Google rejected the recovery itself: the token refresh or the config probe got a
+	// 401/403, or the cookie rotation was rejected and the config had no account email. A rejected rotation
+	// alone isn't conclusive, since the refresh and probe after it can still work.
+	conclusive bool
+	// stale is set when the client was disconnected or reconnected since the recovery was requested, so its
+	// result belongs to an old session and nothing was changed.
+	stale bool
 	// fatal is set when the refresh showed that the pairing no longer exists, which no retry can fix.
 	fatal error
 	// err is any other error, e.g. a network or server error.
@@ -286,19 +316,28 @@ func isSessionCookieInvalid(err error) bool {
 // that the cookies are still signed in to an account. Concurrent and closely spaced calls share one refresh,
 // but never across sessions: a result from before the last connect or disconnect isn't reused.
 func (c *Client) refreshAfterAuthRejection(ctx context.Context) authRefreshResult {
+	// Read the session before waiting: a recovery requested before a disconnect must not run against (and
+	// store credentials into) the session that comes after it.
+	gen := c.sessionGen.Load()
+	epoch := c.authFailures.currentEpoch()
 	select {
 	case c.authRefreshSem <- struct{}{}:
 	case <-ctx.Done():
 		return authRefreshResult{err: ctx.Err()}
 	}
 	defer func() { <-c.authRefreshSem }()
-	epoch := c.authFailures.currentEpoch()
+	if c.sessionGen.Load() != gen || c.authFailures.currentEpoch() != epoch {
+		return authRefreshResult{err: ErrClientDisconnected, stale: true}
+	}
 	if c.lastAuthRefreshEpoch == epoch && !c.lastAuthRefresh.IsZero() && time.Since(c.lastAuthRefresh) < minAuthRefreshInterval {
 		res := c.lastAuthRefreshResult
 		res.cached = true
 		return res
 	}
-	res := c.doRefreshAfterAuthRejection(ctx)
+	res := c.doRefreshAfterAuthRejection(withSessionGen(ctx, gen), gen)
+	if res.stale {
+		return res
+	}
 	c.lastAuthRefresh = time.Now()
 	c.lastAuthRefreshResult = res
 	c.lastAuthRefreshEpoch = epoch
@@ -309,16 +348,37 @@ func (c *Client) refreshAfterAuthRejection(ctx context.Context) authRefreshResul
 	return res
 }
 
-func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefreshResult) {
+// doRefreshAfterAuthRejection runs the recovery steps for session generation gen, which ctx is bound to. It
+// stops (stale) as soon as the session changes, so it never sends a request or stores credentials for the
+// next session.
+func (c *Client) doRefreshAfterAuthRejection(ctx context.Context, gen uint64) (res authRefreshResult) {
 	log := zerolog.Ctx(ctx)
+	stale := func(err error) bool {
+		if errors.Is(err, ErrClientDisconnected) || c.sessionGen.Load() != gen {
+			res = authRefreshResult{err: ErrClientDisconnected, stale: true}
+			log.Debug().Msg("Session changed during credential recovery, dropping it")
+			return true
+		}
+		return false
+	}
+	rotationRejected := false
 	if c.AuthData.IsGoogleAccount() && c.AuthData.HasCookies() {
 		if err := c.RotateCookies(ctx); err != nil {
-			res.httpRejected = isHTTPAuthRejection(err)
+			if stale(err) {
+				return
+			}
+			rotationRejected = isHTTPAuthRejection(err)
 			log.Debug().Err(err).Msg("Failed to rotate Google cookies after an authentication error")
 		}
 	}
+	if stale(nil) {
+		return
+	}
 	if err := c.refreshAuthTokenOpts(ctx, nil, true); err != nil {
-		res.httpRejected = res.httpRejected || isHTTPAuthRejection(err)
+		if stale(err) {
+			return
+		}
+		res.conclusive = isHTTPAuthRejection(err)
 		switch {
 		case errors.Is(err, events.ErrRequestedEntityNotFound):
 			res.fatal = err
@@ -331,15 +391,23 @@ func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefre
 		log.Warn().Err(err).Bool("rejected", res.rejected).Msg("Failed to refresh auth token after an authentication error")
 		return
 	}
+	if stale(nil) {
+		return
+	}
 	if c.AuthData.IsGoogleAccount() {
 		// fetchConfig rather than FetchConfig: this can run concurrently with users of c.Config.
 		if config, err := c.fetchConfig(ctx); err != nil {
+			if stale(err) {
+				return
+			}
 			res.rejected = isAuthRejection(err)
+			res.conclusive = isHTTPAuthRejection(err)
 			res.err = err
 			log.Warn().Err(err).Bool("rejected", res.rejected).Msg("Failed to fetch config after an authentication error")
 			return
 		} else if config.GetDeviceInfo().GetEmail() == "" {
 			res.rejected = true
+			res.conclusive = rotationRejected
 			res.err = ErrNoEmailInConfig
 			log.Warn().Msg("Config has no account email after an authentication error, the cookies may be signed out")
 			return
@@ -349,11 +417,19 @@ func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefre
 	return
 }
 
+// isCookieRejection reports whether cause rejected the session cookies of a Google account session: a 401
+// with SESSION_COOKIE_INVALID or, while such a rejection waits for confirmation, any 401/403 (such as a
+// rejected token refresh before the next poll).
+func (c *Client) isCookieRejection(cause error) bool {
+	return c.AuthData.IsGoogleAccount() &&
+		(isSessionCookieInvalid(cause) || (isHTTPAuthRejection(cause) && c.authFailures.cookieConfirmationPending()))
+}
+
 // classifyAuthCheck says what a check after cause showed. accountCheck is set when cause is a config without
 // account email rather than a rejected request.
 func classifyAuthCheck(res authRefreshResult, accountCheck, invalidSessionCookie bool) authFailureKind {
 	switch {
-	case invalidSessionCookie && res.httpRejected && !res.cached:
+	case invalidSessionCookie && res.conclusive && !res.cached:
 		return authFailureCookieRejected
 	case res.rejected && !res.cached:
 		return authFailureRefreshRejected
@@ -393,7 +469,8 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 		log.Info().Msg("Config has the account email again, polling")
 		return true
 	}
-	kind := classifyAuthCheck(res, accountCheck, c.AuthData.IsGoogleAccount() && isSessionCookieInvalid(cause))
+	kind := classifyAuthCheck(res, accountCheck, c.isCookieRejection(cause))
+	c.authFailures.cookiesSeen(epoch, c.AuthData.cookiesVersion())
 	giveUp, backoff, stale := c.authFailures.record(epoch, time.Now(), kind)
 	if stale {
 		log.Debug().Msg("Session was reset while refreshing credentials")

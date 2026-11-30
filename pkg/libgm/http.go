@@ -58,8 +58,11 @@ func (c *Client) makeProtobufHTTPRequestContext(ctx context.Context, url string,
 			return nil, err
 		}
 		util.BuildRelayHeaders(req, contentType, "*/*")
+		gen, err := c.requestGen(ctx)
+		if err != nil {
+			return nil, err
+		}
 		c.AuthData.AddCookiesToRequest(req)
-		gen := c.sessionGen.Load()
 		res, reqErr := client.Do(req)
 		if reqErr != nil {
 			return res, reqErr

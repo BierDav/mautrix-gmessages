@@ -495,33 +495,59 @@ func TestLongPollGivesUpAfterRepeatedRejections(t *testing.T) {
 	}
 }
 
+func withCookieConfirmation(t *testing.T, d time.Duration) {
+	old := cookieRejectionConfirmation
+	cookieRejectionConfirmation = d
+	t.Cleanup(func() { cookieRejectionConfirmation = old })
+}
+
 func TestLongPollGivesUpAfterConfirmedCookieRejection(t *testing.T) {
 	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, time.Hour)
-	oldWindow := cookieRejectionConfirmation
-	cookieRejectionConfirmation = 20 * time.Millisecond
-	t.Cleanup(func() { cookieRejectionConfirmation = oldWindow })
+	withCookieConfirmation(t, 20*time.Millisecond)
 
-	for _, rejectedEndpoint := range []string{util.RotateCookiesURL, util.RegisterRefreshURL} {
-		t.Run(rejectedEndpoint, func(t *testing.T) {
+	rejected := func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusForbidden, "text/plain", nil)
+	}
+	cases := []struct {
+		name     string
+		handlers map[string]func(req *http.Request, n int) *http.Response
+	}{
+		{"token refresh rejected", map[string]func(req *http.Request, n int) *http.Response{
+			util.RegisterRefreshURL: rejected,
+		}},
+		{"rotation and refresh rejected", map[string]func(req *http.Request, n int) *http.Response{
+			util.RotateCookiesURL:   rejected,
+			util.RegisterRefreshURL: rejected,
+		}},
+		{"config probe rejected", map[string]func(req *http.Request, n int) *http.Response{
+			util.ConfigURL: rejected,
+		}},
+		{"rotation rejected and signed out", map[string]func(req *http.Request, n int) *http.Response{
+			util.RotateCookiesURL: rejected,
+			util.ConfigURL:        configWithEmail(t, ""),
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			fake := newFakeGoogle(t)
 			fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
 				return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidSessionCookieBody)
 			})
 			fake.handle(util.RegisterRefreshURL, refreshOK(t, "new-token"))
 			fake.handle(util.ConfigURL, configWithEmail(t, "user@example.com"))
-			fake.handle(rejectedEndpoint, func(req *http.Request, n int) *http.Response {
-				return respond(req, http.StatusForbidden, "text/plain", nil)
-			})
+			for url, fn := range tc.handlers {
+				fake.handle(url, fn)
+			}
 			cli, rec := newTestGoogleClient(t, fake)
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			start := time.Now()
 			cli.doLongPoll(ctx, true, false, nil)
 			if time.Since(start) < cookieRejectionConfirmation {
 				t.Fatal("long polling stopped before confirmation")
 			}
-			if got := fake.count(rejectedEndpoint); got != 2 {
-				t.Errorf("tried credential recovery %d times, want 2", got)
+			if got := fake.count(util.ReceiveMessagesURLGoogle); got != 2 {
+				t.Errorf("polled %d times, want 2", got)
 			}
 			last := rec.snapshot()
 			fatal, ok := last[len(last)-1].(*events.ListenFatalError)
@@ -532,14 +558,127 @@ func TestLongPollGivesUpAfterConfirmedCookieRejection(t *testing.T) {
 	}
 }
 
+// A rejected cookie rotation is only a hint: when the token refresh and config probe after it work, two
+// SESSION_COOKIE_INVALID polls must not log the session out through the fast path.
+func TestRejectedRotationAloneDoesNotConfirmCookieRejection(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, time.Hour)
+	withCookieConfirmation(t, 5*time.Millisecond)
+	fake := newFakeGoogle(t)
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidSessionCookieBody)
+	})
+	fake.handle(util.RotateCookiesURL, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusForbidden, "text/plain", nil)
+	})
+	fake.handle(util.RegisterRefreshURL, refreshOK(t, "new-token"))
+	fake.handle(util.ConfigURL, configWithEmail(t, "user@example.com"))
+	cli, rec := newTestGoogleClient(t, fake)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	cli.doLongPoll(ctx, true, false, nil)
+	if got := fake.count(util.ReceiveMessagesURLGoogle); got < 3 {
+		t.Fatalf("polled %d times, want the slow path to keep retrying", got)
+	}
+	if n := rec.countOf(isEvent[*events.ListenFatalError]); n != 0 {
+		t.Fatalf("got %d ListenFatalError events, want none", n)
+	}
+}
+
+func TestCookieConfirmationStartsOverWhenRecoveryWorksOrCookiesChange(t *testing.T) {
+	var tr authFailureTracker
+	start := time.Now()
+	tr.cookiesSeen(0, 1)
+	tr.record(0, start, authFailureCookieRejected)
+	if !tr.cookieConfirmationPending() {
+		t.Fatal("no confirmation pending after a cookie rejection")
+	}
+	tr.record(0, start.Add(time.Second), authFailureRejected)
+	if tr.cookieConfirmationPending() {
+		t.Fatal("a successful recovery didn't start the confirmation over")
+	}
+	tr.record(0, start.Add(2*time.Second), authFailureCookieRejected)
+	tr.cookiesSeen(0, 2)
+	if giveUp, _, _ := tr.record(0, start.Add(2*time.Second+cookieRejectionConfirmation), authFailureCookieRejected); giveUp {
+		t.Fatal("a rejection of new cookies confirmed the rejection of the old ones")
+	}
+	tr.cookiesSeen(0, 2)
+	if giveUp, _, _ := tr.record(0, start.Add(3*time.Second+2*cookieRejectionConfirmation), authFailureCookieRejected); !giveUp {
+		t.Fatal("two rejections of the same cookies didn't confirm")
+	}
+}
+
+// A proactive token refresh rejected while a cookie rejection waits for confirmation must not push the
+// session back to the slow path: the loop polls with the still valid token instead.
+func TestPendingCookieConfirmationPollsWithUsableToken(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, time.Hour)
+	withCookieConfirmation(t, 20*time.Millisecond)
+	fake := newFakeGoogle(t)
+	fake.handle(util.RegisterRefreshURL, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidCredentialsBody)
+	})
+	cli, rec := newTestGoogleClient(t, fake)
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		// From now on the token is due for a proactive refresh, but still valid.
+		cli.AuthData.lock.Lock()
+		cli.AuthData.TachyonExpiry = time.Now().Add(RefreshTachyonBuffer / 2)
+		cli.AuthData.lock.Unlock()
+		return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidSessionCookieBody)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cli.doLongPoll(ctx, true, false, nil)
+	if got := fake.count(util.ReceiveMessagesURLGoogle); got != 2 {
+		t.Errorf("polled %d times, want 2", got)
+	}
+	last := rec.snapshot()
+	if fatal, ok := last[len(last)-1].(*events.ListenFatalError); !ok || !errors.Is(fatal.Error, ErrAuthRecoveryExhausted) {
+		t.Fatalf("last event %v doesn't report exhausted auth recovery", last[len(last)-1])
+	}
+}
+
+// When the token can't be used any more, the refresh before the next poll is rejected instead of the poll.
+// That rejection confirms the pending cookie rejection rather than starting the slow path.
+func TestPendingCookieConfirmationAcceptsRejectedRefresh(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, time.Hour)
+	withCookieConfirmation(t, 20*time.Millisecond)
+	fake := newFakeGoogle(t)
+	fake.handle(util.RegisterRefreshURL, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidCredentialsBody)
+	})
+	cli, rec := newTestGoogleClient(t, fake)
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		cli.AuthData.lock.Lock()
+		cli.AuthData.TachyonExpiry = time.Now().Add(-time.Minute)
+		cli.AuthData.lock.Unlock()
+		return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidSessionCookieBody)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	cli.doLongPoll(ctx, true, false, nil)
+	if time.Since(start) < cookieRejectionConfirmation {
+		t.Fatal("gave up before the confirmation interval")
+	}
+	if got := fake.count(util.ReceiveMessagesURLGoogle); got != 1 {
+		t.Errorf("polled %d times, want 1", got)
+	}
+	last := rec.snapshot()
+	if fatal, ok := last[len(last)-1].(*events.ListenFatalError); !ok || !errors.Is(fatal.Error, ErrAuthRecoveryExhausted) {
+		t.Fatalf("last event %v doesn't report exhausted auth recovery", last[len(last)-1])
+	}
+}
+
 func TestClassifyCookieRejectionKeepsAmbiguousFailuresOnSlowPath(t *testing.T) {
-	if got := classifyAuthCheck(authRefreshResult{httpRejected: true, cached: true}, false, true); got == authFailureCookieRejected {
-		t.Fatal("a cached rotation result confirmed the cookie rejection")
+	if got := classifyAuthCheck(authRefreshResult{conclusive: true, rejected: true, cached: true}, false, true); got == authFailureCookieRejected {
+		t.Fatal("a cached recovery result confirmed the cookie rejection")
+	}
+	if got := classifyAuthCheck(authRefreshResult{}, false, true); got != authFailureRejected {
+		t.Errorf("a successful recovery was classified as %v", got)
 	}
 	if got := classifyAuthCheck(authRefreshResult{err: errors.New("network error")}, false, true); got != authFailureUnconfirmed {
 		t.Errorf("a network error was classified as %v", got)
 	}
-	if got := classifyAuthCheck(authRefreshResult{httpRejected: true, rejected: true}, false, false); got != authFailureRefreshRejected {
+	if got := classifyAuthCheck(authRefreshResult{conclusive: true, rejected: true}, false, false); got != authFailureRefreshRejected {
 		t.Errorf("a generic rejection was classified as %v", got)
 	}
 }

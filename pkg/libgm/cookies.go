@@ -29,10 +29,13 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("user-agent", util.UserAgent)
 	req.Header.Set("origin", "https://accounts.google.com")
+	gen, err := c.requestGen(ctx)
+	if err != nil {
+		return err
+	}
 	c.AuthData.AddCookiesToRequest(req)
 	// The SAPISIDHASH that AddCookiesToRequest adds is for the Messages origin.
 	req.Header.Del("Authorization")
-	gen := c.sessionGen.Load()
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err

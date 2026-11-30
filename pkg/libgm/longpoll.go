@@ -485,7 +485,12 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 	invalidStreams := 0
 	var disconnectedAt time.Time
 	for c.listenID.Load() == listenID {
-		err := c.refreshAuthTokenOpts(ctx, nil, false)
+		var err error
+		if !c.authFailures.cookieConfirmationPending() || !c.AuthData.tachyonTokenUsable(time.Now()) {
+			// While a cookie rejection waits for confirmation, poll with the token as long as it works, so that
+			// the poll (rather than a token refresh) gives the confirming answer.
+			err = c.refreshAuthTokenOpts(ctx, nil, false)
+		}
 		if err != nil {
 			if errors.Is(err, ErrClientDisconnected) || c.listenID.Load() != listenID {
 				log.Debug().Err(err).Msg("Long polling was stopped while refreshing auth token")

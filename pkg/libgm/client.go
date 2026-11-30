@@ -48,6 +48,9 @@ type AuthData struct {
 	PairingID   uuid.UUID `json:"pairing_id,omitempty"`
 
 	Cookies map[string]string `json:"cookies,omitempty"`
+	// cookieVersion changes whenever Cookies changes, so the auth recovery can tell whether a rejection
+	// was about the cookies the session holds now.
+	cookieVersion uint64
 
 	// lock guards every field above once the auth data is in use by a client. Code that changes a field
 	// while a client may be running (token refreshes, cookie updates, clearing the pairing) holds it for
@@ -67,7 +70,22 @@ func (ad *AuthData) MarshalJSON() ([]byte, error) {
 func (ad *AuthData) SetCookies(cookies map[string]string) {
 	ad.lock.Lock()
 	ad.Cookies = cookies
+	ad.cookieVersion++
 	ad.lock.Unlock()
+}
+
+// cookiesVersion returns a value that changes whenever the cookies change.
+func (ad *AuthData) cookiesVersion() uint64 {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.cookieVersion
+}
+
+// tachyonTokenUsable reports whether the tachyon token hasn't expired yet, even if it's due for a refresh.
+func (ad *AuthData) tachyonTokenUsable(now time.Time) bool {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.TachyonAuthToken != nil && ad.TachyonExpiry.After(now)
 }
 
 func (ad *AuthData) CopyForRepair() *AuthData {
@@ -192,6 +210,9 @@ func (ad *AuthData) updateCookiesFromResponseLocked(resp *http.Response) (change
 			ad.Cookies[cookie.Name] = cookie.Value
 			changed = append(changed, cookie.Name)
 		}
+	}
+	if len(changed) > 0 {
+		ad.cookieVersion++
 	}
 	return changed
 }
@@ -560,6 +581,24 @@ func (c *Client) endSessionGen() {
 	c.AuthData.lock.Unlock()
 }
 
+type sessionGenContextKey struct{}
+
+// withSessionGen binds the requests made with ctx to session generation gen: they aren't sent, and the
+// credentials they bring back aren't stored, once the client was disconnected after gen.
+func withSessionGen(ctx context.Context, gen uint64) context.Context {
+	return context.WithValue(ctx, sessionGenContextKey{}, gen)
+}
+
+// requestGen returns the session generation a request made with ctx belongs to: the one bound to ctx by
+// withSessionGen, or the current one. It fails if the bound generation has ended.
+func (c *Client) requestGen(ctx context.Context) (uint64, error) {
+	current := c.sessionGen.Load()
+	if gen, ok := ctx.Value(sessionGenContextKey{}).(uint64); ok && gen != current {
+		return gen, ErrClientDisconnected
+	}
+	return current, nil
+}
+
 // mutateAuthData calls fn with the auth data locked for writing, unless the client was disconnected after
 // gen was read. It returns whether fn was called.
 func (c *Client) mutateAuthData(gen uint64, fn func(ad *AuthData)) bool {
@@ -608,9 +647,12 @@ func (c *Client) fetchConfig(ctx context.Context) (*gmproto.Config, error) {
 	req.Header.Set("sec-fetch-site", "same-origin")
 	req.Header.Del("x-user-agent")
 	req.Header.Del("origin")
+	gen, err := c.requestGen(ctx)
+	if err != nil {
+		return nil, err
+	}
 	c.AuthData.AddCookiesToRequest(req)
 
-	gen := c.sessionGen.Load()
 	resp, err := c.http.Do(req)
 	if resp != nil {
 		c.updateCookiesFromResponse(gen, resp)
@@ -713,7 +755,10 @@ func (c *Client) RefreshAuthToken(ctx context.Context) error {
 
 // refreshAuthTokenOpts refreshes the tachyon token if it expires soon, if push keys are given, or if force is set.
 func (c *Client) refreshAuthTokenOpts(ctx context.Context, pushKeyOverride *PushKeys, force bool) error {
-	gen := c.sessionGen.Load()
+	gen, err := c.requestGen(ctx)
+	if err != nil {
+		return err
+	}
 	browser, token, expiry := c.AuthData.tachyonState()
 	if browser == nil || (time.Until(expiry) > RefreshTachyonBuffer && pushKeyOverride == nil && !force) {
 		return nil
