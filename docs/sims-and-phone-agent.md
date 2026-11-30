@@ -14,14 +14,29 @@ phone agent when it runs.
   default SMS SIM (the phone agent's `default_sms_sub`, else the first active
   SIM). Reactions and typing use the same SIM.
 - **Fallback:** when the room's SIM isn't in the phone's SIM list any more, or
-  is inactive (Google reports `int1 == -1`, or the phone agent reports the
-  profile disabled), the bridge sends from the fallback SIM and posts an
-  `m.notice` saying which SIM it used and why. It says so again when the
-  room's own SIM is back.
+  is inactive (Google reports `int1 == -1` or no SIM payload, or the phone
+  agent reports the profile disabled), the bridge sends from the fallback SIM
+  and posts an `m.notice` saying which SIM it used and why. It says so again
+  when the room's own SIM is back. A notice counts as given only once it was
+  sent, so a room without a Matrix room yet, or a failed send, gets it later.
+- **No usable SIM:** when no SIM can be used (none is active, or the phone
+  agent's report can't be matched to Google's SIMs, see below), messages and
+  reactions fail with a message status saying why, instead of going out
+  without a SIM payload.
+- **Matching the phone agent's SIMs:** each subscription matches at most one
+  of Google's SIMs, by number, else by carrier or display name where that's
+  unambiguous. Google's SIMs that share a carrier and have no number can't be
+  told apart: they keep Google's own active state, and if the phone reports
+  fewer of that carrier's profiles active than Google lists, they're
+  *uncertain*. A room still sends from its own uncertain SIM (with a notice
+  saying the bridge can't verify it), but the fallback never picks an
+  uncertain SIM, and doesn't guess when the phone's default SMS SIM can't be
+  matched: sending fails until a SIM is chosen with `sim`.
 - **SIM list changes** (a settings event from Google, or `sims` from the phone
   agent) update every room. Rooms whose conversation SIM is gone are
-  refetched from the phone, so the room follows the SIM the phone moved the
-  conversation to.
+  refetched from the phone (one per second), so the room follows the SIM the
+  phone moved the conversation to. Changes arriving during a refresh run it
+  again; disconnecting or logging out stops it.
 - **Display:** the room topic shows `SIM: <label> (<number>)` (option
   `sim_in_topic`), and the `m.bridge` state event has the SIM as its `network`
   section (`{"id": "sim-<participant ID>", "displayname": "SIM: …"}`).
@@ -34,7 +49,8 @@ phone agent when it runs.
 ### Commands
 
 - `!gm sim`: list the SIMs, and in a room, the SIM it sends from and why.
-- `!gm sim <n|name|number>`: send from that SIM in this room.
+- `!gm sim <n|name|number>`: send from that SIM in this room. The change is
+  applied before the bridge replies, so the next message uses it.
 - `!gm sim auto`: follow the phone's SIM for the conversation again.
 - `!gm start-chat <number> sim:<n|name>`: start a chat that sends from that
   SIM (also through the provisioning API's identifier).
@@ -53,6 +69,12 @@ keeps one thread per SIM for a contact, the bridge would merge them. This
 hasn't been seen on a real phone: Android's SMS threads are per recipient, and
 the one observed cancellation involved two threads on the same SIM. The option
 `split_dms_by_sim` (default off) keys DMs by number and conversation SIM.
+
+With it, a conversation moving to another SIM never merges rooms: it keeps
+its key when another conversation with the number is already on the new SIM
+(the key is only re-keyed when it's free), and a new conversation whose key
+belongs to a conversation that has since moved to another SIM gets no row
+instead of taking over that conversation's room.
 
 ## Conversation events (tombstones)
 
@@ -77,18 +99,31 @@ Optional (`phone_agent.enabled`); inert when disabled. The contract is
 `docs/gmessages-bridge.md` in the Prism repository.
 
 - **Reads** the `read_topic` JSON stream from ntfy (`since=25h` on start,
-  then the last message ID), reconnecting with backoff. Messages with another
+  then the last message ID), reconnecting with backoff. A stream that stays
+  silent for 2 minutes (ntfy sends a keepalive every 45 s) is reconnected. Messages with another
   `v` or `phone`, or of an unknown type, are ignored. The newest `sims` and
   `health` are the current state.
 - **`sims`** label the SIMs, mark disabled profiles inactive and give the
   default SMS SIM. Google's SIMs are matched by number, else by carrier.
 - **`sms`**: every SMS/MMS row no older than 30 minutes (and not from before
   the bridge started) waits for a message from Google Messages, live or
-  backfilled, with the same direction, a timestamp within two minutes and the
-  same participants (`h(number)` of the conversation's other participants). Without one after two minutes, the bridge fetches the
-  matching conversation and resyncs it with backfill. A matched incoming SMS
-  that arrived on another SIM than the room sends from gets a notice with the
-  `sim` command to switch.
+  backfilled, with the same direction and kind (SMS or MMS; RCS never
+  matches), the same SIM where both sides know it (Google names the SIM of
+  outgoing messages only), a timestamp within two minutes and the same
+  participants (`h(number)` of the conversation's other participants). Events
+  are keyed by row (`kind`, `at`, `addrs`): a further event for a pending row
+  replaces it, and one for a row already matched or reported is ignored.
+  Without a match after two minutes, the bridge fetches the matching
+  conversation's 25 newest messages and bridges every one from the last 32
+  minutes that isn't bridged yet (by message ID), even if it's older than the
+  newest bridged message. Matrix rooms can't take messages in the middle of
+  their history, so such a message is sent as a new one with a note
+  "(delayed, originally sent at …)" and `fi.mau.gmessages.delayed`. A
+  conversation without a room is resynced with backfill instead. The phone's
+  `sms` stream is not complete (Android hides restricted rows such as one-time
+  codes from Prism), so only an unmatched `sms` triggers this, never a missing
+  one. A matched incoming SMS that arrived on another SIM than the room sends
+  from gets a notice with the `sim` command to switch.
 - **`health`** warnings (not Doze-exempt, standby bucket above 20, not the SMS
   app, not running, shell down) are logged and shown in the bridge state as
   `info.phone_agent.health_warnings`.
@@ -96,7 +131,12 @@ Optional (`phone_agent.enabled`); inert when disabled. The contract is
   state maps to another phone state (`connected`, `phone-not-responding`,
   `unpaired`, `other-browser`, `error`), and a `ping` on start and hourly.
 
-Numbers are hashed as the first 16 hex digits of SHA-256 over the E.164 form.
-The bridge normalizes `+…` and `00…`, and national `0…` numbers with
-`default_country_code`. Everything else is hashed as given, lower-cased,
-without whitespace.
+Numbers are hashed as the first 16 hex digits of SHA-256 over the E.164 form,
+normalized like the phone's `GmNumbers.e164`: only digits, whitespace and
+`+ - ( ) . /` are allowed; `+` or `00` followed by 8 to 15 digits not starting
+with 0 gives `+digits`; 6 digits or fewer are short codes; a national number
+with a trunk 0 gets `default_country_code` in place of the 0. Everything else
+is hashed as given, lower-cased, without whitespace (`BANK-ALERT` →
+`bank-alert`). The phone tries libphonenumber before the trunk-0 rule, which
+the bridge doesn't have: national numbers without a trunk 0 (and Italian
+numbers, which keep their 0) can hash differently.
