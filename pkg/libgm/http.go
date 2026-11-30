@@ -62,7 +62,7 @@ func (c *Client) makeProtobufHTTPRequestContext(ctx context.Context, url string,
 		if err != nil {
 			return nil, err
 		}
-		c.AuthData.AddCookiesToRequest(req)
+		req = c.AuthData.addCookiesToRequest(req)
 		res, reqErr := client.Do(req)
 		if reqErr != nil {
 			return res, reqErr

@@ -420,7 +420,7 @@ func TestLongPollRecoversFromOne401(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		cli.doLongPoll(ctx, true, false, nil)
+		cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
 		close(done)
 	}()
 
@@ -465,7 +465,7 @@ func TestLongPollGivesUpAfterRepeatedRejections(t *testing.T) {
 	cli, rec := newTestGoogleClient(t, fake)
 
 	start := time.Now()
-	stillRunning := cli.doLongPoll(context.Background(), true, false, nil)
+	stillRunning := cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil)
 	if stillRunning {
 		t.Error("doLongPoll returned true after giving up")
 	}
@@ -542,7 +542,7 @@ func TestLongPollGivesUpAfterConfirmedCookieRejection(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			start := time.Now()
-			cli.doLongPoll(ctx, true, false, nil)
+			cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
 			if time.Since(start) < cookieRejectionConfirmation {
 				t.Fatal("long polling stopped before confirmation")
 			}
@@ -575,7 +575,7 @@ func TestRejectedRotationAloneDoesNotConfirmCookieRejection(t *testing.T) {
 	cli, rec := newTestGoogleClient(t, fake)
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	cli.doLongPoll(ctx, true, false, nil)
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
 	if got := fake.count(util.ReceiveMessagesURLGoogle); got < 3 {
 		t.Fatalf("polled %d times, want the slow path to keep retrying", got)
 	}
@@ -626,7 +626,7 @@ func TestPendingCookieConfirmationPollsWithUsableToken(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	cli.doLongPoll(ctx, true, false, nil)
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
 	if got := fake.count(util.ReceiveMessagesURLGoogle); got != 2 {
 		t.Errorf("polled %d times, want 2", got)
 	}
@@ -655,7 +655,7 @@ func TestPendingCookieConfirmationAcceptsRejectedRefresh(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
-	cli.doLongPoll(ctx, true, false, nil)
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
 	if time.Since(start) < cookieRejectionConfirmation {
 		t.Fatal("gave up before the confirmation interval")
 	}
@@ -703,7 +703,7 @@ func TestQRLoginUsesCookieFreeLongPolling(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		cli.doLongPoll(ctx, true, false, nil)
+		cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
 		close(done)
 	}()
 	rec.waitFor(t, "ListenRecovered", isEvent[*events.ListenRecovered])
@@ -726,7 +726,7 @@ func TestLongPollStopsAtOnceWhenPairingIsGone(t *testing.T) {
 	})
 	cli, rec := newTestGoogleClient(t, fake)
 
-	cli.doLongPoll(context.Background(), true, false, nil)
+	cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil)
 	var fatal *events.ListenFatalError
 	for _, e := range rec.snapshot() {
 		if f, ok := e.(*events.ListenFatalError); ok {

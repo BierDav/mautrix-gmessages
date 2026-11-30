@@ -174,7 +174,7 @@ func TestLongPollAlternating401AndSignInPageGivesUp(t *testing.T) {
 	cli, rec := newTestGoogleClient(t, fake)
 
 	done := make(chan bool, 1)
-	go func() { done <- cli.doLongPoll(context.Background(), true, false, nil) }()
+	go func() { done <- cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil) }()
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
@@ -196,7 +196,7 @@ func TestLongPollBacksOffOnMalformedStream(t *testing.T) {
 	})
 	cli, rec := newTestGoogleClient(t, fake)
 
-	go cli.doLongPoll(context.Background(), true, false, nil)
+	go cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil)
 	time.Sleep(200 * time.Millisecond)
 	cli.closeLongPolling()
 	// Backoff of 40, 60, 80ms...: a handful of polls, not thousands.
@@ -223,7 +223,7 @@ func TestLongPollExhausted403IsTyped(t *testing.T) {
 	})
 	cli, rec := newTestGoogleClient(t, fake)
 
-	cli.doLongPoll(context.Background(), true, false, nil)
+	cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil)
 	fatal := assertExhausted(t, rec)
 	var httpErr events.HTTPError
 	if !errors.As(fatal.Error, &httpErr) || httpErr.Resp.StatusCode != http.StatusForbidden {

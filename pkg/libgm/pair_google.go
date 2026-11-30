@@ -449,10 +449,16 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
 		return "", nil, fmt.Errorf("failed to parse destination UUID: %w", err)
 	}
 	c.AuthData.DestRegID = destRegUUID
-	var longPollConnectWait sync.WaitGroup
-	longPollConnectWait.Add(1)
-	go c.doLongPoll(bgCtx, false, false, longPollConnectWait.Done)
-	longPollConnectWait.Wait()
+	// Wait for the long polling to connect, or to stop without connecting (e.g. on Disconnect).
+	longPollConnected := make(chan struct{})
+	var connectedOnce sync.Once
+	markConnected := func() { connectedOnce.Do(func() { close(longPollConnected) }) }
+	listener := c.newListener()
+	go func() {
+		defer markConnected()
+		c.doLongPoll(bgCtx, listener, false, false, markConnected)
+	}()
+	<-longPollConnected
 	ps := NewPairingSession(*destRegDev)
 	clientInit, _, err := ps.PreparePayloads()
 	if err != nil {

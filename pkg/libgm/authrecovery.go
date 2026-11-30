@@ -23,6 +23,17 @@ import (
 // refreshes its credentials and retries. It's sent in a ListenTemporaryError event.
 var ErrAuthRecovering = errors.New("google rejected the credentials, refreshing them and retrying")
 
+// CookiesRejectedError is wrapped in the ErrAuthRecoveryExhausted error of a Google account session. Version
+// is the AuthData.CookiesVersion that Google rejected: if the session has other cookies by the time the error
+// is handled, they weren't rejected and must not be dropped.
+type CookiesRejectedError struct {
+	Version uint64
+}
+
+func (e *CookiesRejectedError) Error() string {
+	return fmt.Sprintf("google rejected cookie version %d", e.Version)
+}
+
 // ErrAuthRecoveryExhausted wraps the last error when Google kept rejecting the credentials and the refreshes
 // for longer than the bounded recovery allows. It's sent in a ListenFatalError event and means the session
 // is logged out: the cookies (or, without a Google account, the pairing) need to be replaced.
@@ -317,9 +328,13 @@ func isSessionCookieInvalid(err error) bool {
 // but never across sessions: a result from before the last connect or disconnect isn't reused.
 func (c *Client) refreshAfterAuthRejection(ctx context.Context) authRefreshResult {
 	// Read the session before waiting: a recovery requested before a disconnect must not run against (and
-	// store credentials into) the session that comes after it.
-	gen := c.sessionGen.Load()
+	// store credentials into) the session that comes after it. A ctx bound to a session (such as the one of
+	// the rejected request) is checked against that session.
 	epoch := c.authFailures.currentEpoch()
+	gen, err := c.requestGen(ctx)
+	if err != nil {
+		return authRefreshResult{err: ErrClientDisconnected, stale: true}
+	}
 	select {
 	case c.authRefreshSem <- struct{}{}:
 	case <-ctx.Done():
@@ -469,14 +484,24 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 		log.Info().Msg("Config has the account email again, polling")
 		return true
 	}
-	kind := classifyAuthCheck(res, accountCheck, c.isCookieRejection(cause))
-	c.authFailures.cookiesSeen(epoch, c.AuthData.cookiesVersion())
+	// A cookie rejection only counts toward the fast confirmation if the rejected request carried the cookies
+	// the session still has: a rejection of cookies that a rotation replaced since says nothing about the
+	// new ones.
+	cookies := c.AuthData.CookiesVersion()
+	sent, tagged := sentCookiesVersion(cause)
+	kind := classifyAuthCheck(res, accountCheck, tagged && sent == cookies && c.isCookieRejection(cause))
+	c.authFailures.cookiesSeen(epoch, cookies)
 	giveUp, backoff, stale := c.authFailures.record(epoch, time.Now(), kind)
 	if stale {
 		log.Debug().Msg("Session was reset while refreshing credentials")
 		return false
 	}
 	failures, rejections, firstFailure := c.authFailures.snapshot()
+	if giveUp && c.AuthData.CookiesVersion() != cookies {
+		// The cookies changed while this check ran: the verdict was about the old ones, so retry with the new.
+		log.Info().Msg("Cookies changed during the credential check, not giving up yet")
+		giveUp = false
+	}
 	if giveUp {
 		log.Error().
 			Err(cause).
@@ -485,7 +510,11 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 			Time("first_failure", firstFailure).
 			Msg("Google kept rejecting the credentials, giving up")
 		if loggedIn {
-			c.triggerEvent(&events.ListenFatalError{Error: fmt.Errorf("%w: %w", ErrAuthRecoveryExhausted, cause)})
+			err := fmt.Errorf("%w: %w", ErrAuthRecoveryExhausted, cause)
+			if c.AuthData.IsGoogleAccount() {
+				err = fmt.Errorf("%w: %w", err, &CookiesRejectedError{Version: cookies})
+			}
+			c.triggerEvent(&events.ListenFatalError{Error: err})
 		}
 		return false
 	}
