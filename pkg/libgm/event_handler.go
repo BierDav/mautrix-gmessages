@@ -247,20 +247,21 @@ func (c *Client) deduplicateUpdate(id string, msg *IncomingRPCMessage) bool {
 func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 	msg, err := c.decryptInternalMessage(rawMsg)
 	if err != nil {
+		browser, mobile := c.AuthData.devices()
 		c.Logger.Err(err).
 			Str("message_id", rawMsg.ResponseID).
 			Stringer("bugle_route", rawMsg.BugleRoute).
 			Stringer("message_type", rawMsg.MessageType).
 			Bool("google_account", c.AuthData.IsGoogleAccount()).
-			Bool("mobile_matches", rawMsg.GetMobile().GetSourceID() == c.AuthData.Mobile.GetSourceID()).
-			Bool("browser_matches", rawMsg.GetBrowser().GetSourceID() == c.AuthData.Browser.GetSourceID()).
+			Bool("mobile_matches", rawMsg.GetMobile().GetSourceID() == mobile.GetSourceID()).
+			Bool("browser_matches", rawMsg.GetBrowser().GetSourceID() == browser.GetSourceID()).
 			Msg("Failed to decode incoming RPC message")
 		c.sessionHandler.queueMessageAck(rawMsg.ResponseID)
 		if errors.Is(err, crypto.ErrHMACMismatch) {
 			if c.skipCount > 0 {
 				c.skipCount--
-			} else if rawMsg.GetBrowser().GetSourceID() == c.AuthData.Browser.GetSourceID() &&
-				rawMsg.GetMobile().GetSourceID() == c.AuthData.Mobile.GetSourceID() &&
+			} else if rawMsg.GetBrowser().GetSourceID() == browser.GetSourceID() &&
+				rawMsg.GetMobile().GetSourceID() == mobile.GetSourceID() &&
 				c.hmacFailures.Add(1) == hmacFailureLimit {
 				c.triggerEvent(&events.ListenFatalError{Error: fmt.Errorf("%w: %d data events in a row failed to decrypt", ErrPairingKeysRejected, hmacFailureLimit)})
 			}

@@ -30,3 +30,6 @@ const SignInGaiaURL = registrationBaseURL + "/SignInGaia"
 const RegisterRefreshURL = registrationBaseURL + "/RegisterRefresh"
 
 const ConfigURL = "https://messages.google.com/web/config"
+
+// RotateCookiesURL is where Google's web pages refresh the short-lived __Secure-*PSIDTS session cookies.
+const RotateCookiesURL = "https://accounts.google.com/RotateCookies"

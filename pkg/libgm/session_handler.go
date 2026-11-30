@@ -87,6 +87,19 @@ func (s *SessionHandler) postMessage(ctx context.Context, payload proto.Message)
 	_, err := typedHTTPResponse[*gmproto.OutgoingRPCResponse](
 		s.client.makeProtobufHTTPRequestContext(ctx, url, payload, ContentTypePBLite, false),
 	)
+	if isAuthRejection(err) && !errors.Is(err, events.ErrCallerNoPermission) {
+		// Refresh the credentials and retry once. The request was rejected, so it can't have been delivered.
+		// Whether the session is really gone is decided by the long polling loop, not by single requests.
+		if res := s.client.refreshAfterAuthRejection(ctx); res.ok() {
+			if msg, ok := payload.(*gmproto.OutgoingRPCMessage); ok && msg.GetAuth() != nil {
+				msg.Auth.TachyonAuthToken = s.client.AuthData.tachyonToken()
+			}
+			zerolog.Ctx(ctx).Debug().Err(err).Msg("Retrying request after refreshing credentials")
+			_, err = typedHTTPResponse[*gmproto.OutgoingRPCResponse](
+				s.client.makeProtobufHTTPRequestContext(ctx, url, payload, ContentTypePBLite, false),
+			)
+		}
+	}
 	if !errors.Is(err, events.ErrCallerNoPermission) {
 		s.permissionDenials.Store(0)
 	} else if s.permissionDenials.Add(1) == permissionDeniedLimit {
@@ -306,7 +319,7 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
 	}
 
 	message := &gmproto.OutgoingRPCMessage{
-		Mobile: s.client.AuthData.Mobile,
+		Mobile: s.client.AuthData.mobileDevice(),
 		Data: &gmproto.OutgoingRPCMessage_Data{
 			RequestID:  requestID,
 			BugleRoute: gmproto.BugleRoute_DataEvent,
@@ -317,7 +330,7 @@ func (s *SessionHandler) buildMessage(params SendMessageParams) (string, proto.M
 		},
 		Auth: &gmproto.OutgoingRPCMessage_Auth{
 			RequestID:        requestID,
-			TachyonAuthToken: s.client.AuthData.TachyonAuthToken,
+			TachyonAuthToken: s.client.AuthData.tachyonToken(),
 			ConfigVersion:    util.ConfigMessage,
 		},
 		DestRegistrationIDs: []string{},
@@ -420,13 +433,13 @@ func (s *SessionHandler) sendAckRequest() {
 	for i, reqID := range dataToAck {
 		ackMessages[i] = &gmproto.AckMessageRequest_Message{
 			RequestID: reqID,
-			Device:    s.client.AuthData.Browser,
+			Device:    s.client.AuthData.browserDevice(),
 		}
 	}
 	payload := &gmproto.AckMessageRequest{
 		AuthData: &gmproto.AuthMessage{
 			RequestID:        uuid.NewString(),
-			TachyonAuthToken: s.client.AuthData.TachyonAuthToken,
+			TachyonAuthToken: s.client.AuthData.tachyonToken(),
 			Network:          s.client.AuthData.AuthNetwork(),
 			ConfigVersion:    util.ConfigMessage,
 		},

@@ -59,11 +59,12 @@ func (c *Client) makeProtobufHTTPRequestContext(ctx context.Context, url string,
 		}
 		util.BuildRelayHeaders(req, contentType, "*/*")
 		c.AuthData.AddCookiesToRequest(req)
+		gen := c.sessionGen.Load()
 		res, reqErr := client.Do(req)
 		if reqErr != nil {
 			return res, reqErr
 		}
-		c.AuthData.UpdateCookiesFromResponse(res)
+		c.updateCookiesFromResponse(gen, res)
 		if longPoll || res.StatusCode < 500 || attempt >= ServerErrorMaxAttempts {
 			return res, nil
 		}

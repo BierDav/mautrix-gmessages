@@ -20,4 +20,53 @@ ignore = [
   "docs/fork.md",
 ]
 
-# Source patches are added here by the PR that introduces them.
+[[patch]]
+id = "auth-recovery"
+summary = "A 401 on long polling or a request is retried after refreshing the credentials (cookie rotation, tachyon token, config probe); the session is declared logged out only after the refresh is rejected repeatedly over a bounded window"
+paths = [
+  "pkg/libgm/authrecovery.go",
+  "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/cookies.go",
+  "pkg/libgm/client.go",
+  "pkg/libgm/http.go",
+  "pkg/libgm/longpoll.go",
+  "pkg/libgm/session_handler.go",
+  "pkg/libgm/util/paths.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/handlegmessages.go",
+]
+tests = ["pkg/libgm/authrecovery_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "persist-cookies"
+summary = "Cookies Google changes on any response are merged (deletions ignored) and saved to the login within seconds and on disconnect, so a restart never resumes with stale cookies"
+paths = [
+  "pkg/libgm/client.go",
+  "pkg/libgm/cookies.go",
+  "pkg/libgm/cookies_test.go",
+  "pkg/libgm/events/cookies.go",
+  "pkg/connector/sessionsave.go",
+  "pkg/connector/client.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/login.go",
+]
+tests = ["pkg/libgm/cookies_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "reactivation"
+summary = "set-active command and network.auto_reactivate (default true): take the web session back after Messages was opened elsewhere, with doubling backoff and a stop after 8 takeovers in a row so two bridges can't ping-pong"
+paths = [
+  "pkg/connector/reactivate.go",
+  "pkg/connector/reactivate_test.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/config.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/example-config.yaml",
+  "pkg/connector/handlegmessages.go",
+]
+tests = ["pkg/connector/reactivate_test.go"]
+upstream = "none"

@@ -26,7 +26,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
@@ -273,7 +272,7 @@ func (gl *GoogleLoginProcess) Start(ctx context.Context) (*bridgev2.LoginStep, e
 func (gl *GoogleLoginProcess) StartWithOverride(ctx context.Context, override *bridgev2.UserLogin) (*bridgev2.LoginStep, error) {
 	meta := override.Metadata.(*UserLoginMetadata)
 	// Only allow reauth if the target login has crypto keys and was signed in with Google.
-	if meta != nil && meta.Session != nil && meta.Session.TachyonAuthToken != nil && meta.Session.PairingID != uuid.Nil && meta.Session.Mobile != nil {
+	if meta != nil && meta.Session != nil && meta.Session.HasPairing() {
 		gl.Override = override
 	} else if meta != nil && meta.Session != nil && meta.Session.HasCookies() {
 		step, err := gl.submitWithAuthData(ctx, meta.Session.CopyForRepair(), true)
@@ -309,7 +308,7 @@ func (gl *GoogleLoginProcess) doOverrideLogin(ctx context.Context, cookies map[s
 			Str("old_login", meta.Session.Mobile.GetSourceID()).
 			Str("new_login", cli.Client.Config.GetDeviceInfo().GetEmail()).
 			Msg("Reauthenticated with wrong account")
-	} else if err = cli.Client.Connect(bgCtx); err != nil {
+	} else if err = cli.connectAfterRelogin(bgCtx); err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to reconnect existing client after Google relogin")
 	} else {
 		err = gl.Override.Save(ctx)
@@ -328,6 +327,15 @@ func (gl *GoogleLoginProcess) doOverrideLogin(ctx context.Context, cookies map[s
 	}
 	meta.Session.SetCookies(nil)
 	return nil, nil
+}
+
+// connectAfterRelogin connects the existing libgm client after new cookies were set. Unlike Connect, it fails
+// at once if Google rejects the credentials, so the login can report it. Like Connect, it resumes saving the
+// credentials, which stopped when the session was invalidated. The caller saves the login right after, which
+// covers credentials that changed before the saver started.
+func (gc *GMClient) connectAfterRelogin(ctx context.Context) error {
+	gc.resetPushStream()
+	return gc.sessionSave.startAfter(func() error { return gc.Client.Connect(ctx) })
 }
 
 func (gl *GoogleLoginProcess) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
@@ -350,6 +358,10 @@ func (gl *GoogleLoginProcess) submitWithAuthData(ctx context.Context, ad *libgm.
 		gl.Main.br.GetHTTPClientSettings(),
 	)
 	gl.Client.SetEventHandler(func(evt any) {
+		if _, ok := evt.(*events.CookiesUpdated); ok {
+			// Saved with the login once pairing completes.
+			return
+		}
 		gl.Client.Logger.Warn().Type("event_type", evt).Msg("Unexpected pre-pairing event")
 	})
 	err := gl.Client.FetchConfig(ctx)

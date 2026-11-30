@@ -5,6 +5,8 @@
 # Pushes to patched: the same, then a multi-arch image is published to
 # ghcr.io/bierdav/mautrix-gmessages as <upstream-version>-fork.<n> and
 # sha-<commit>, with a matching git tag and GitHub release.
+# Manual runs publish too, but only from patched. A release tag that already
+# exists (as a git tag or an image tag) is refused, never overwritten.
 name: fork-release
 
 on:
@@ -19,8 +21,12 @@ on:
         required: false
         type: string
 
+# Pull request runs are grouped per pull request and replaced by newer pushes.
+# Every publishing run shares one group, so two runs can't pick the same next
+# release tag. (GitHub keeps at most one run waiting per group: if several
+# pushes queue up, the newest one is released.)
 concurrency:
-  group: fork-release-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('fork-release-pr-{0}', github.ref) || 'fork-release-publish' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -38,6 +44,7 @@ jobs:
       upstream_tag: ${{ steps.ver.outputs.upstream_tag }}
       release_tag: ${{ steps.ver.outputs.release_tag }}
       image_repo: ${{ steps.ver.outputs.image_repo }}
+      publish: ${{ steps.ver.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +56,16 @@ jobs:
           RELEASE_TAG_OVERRIDE: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/patched ]]; then
+              echo "::error::Releases are published from patched only, not ${GITHUB_REF}"
+              exit 1
+            fi
+            publish=true
+          fi
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
           owner_lc="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           echo "image_repo=ghcr.io/${owner_lc}/mautrix-gmessages" >> "$GITHUB_OUTPUT"
 
@@ -60,6 +77,10 @@ jobs:
 
           if [[ -n "$RELEASE_TAG_OVERRIDE" ]]; then
             release_tag="$RELEASE_TAG_OVERRIDE"
+            if [[ ! "$release_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$ ]]; then
+              echo "::error::Release tag override ${release_tag} isn't <upstream-version>-fork.<n>"
+              exit 1
+            fi
           else
             base_ver="${upstream_tag#v}"
             max_n=0
@@ -70,6 +91,12 @@ jobs:
               fi
             done < <(git tag -l "${base_ver}-fork.*")
             release_tag="${base_ver}-fork.$((max_n + 1))"
+          fi
+          # Never move a released tag: the image and the git release must stay
+          # in step. (Checked again right before publishing.)
+          if git rev-parse -q --verify "refs/tags/${release_tag}" >/dev/null; then
+            echo "::error::Tag ${release_tag} already exists; pick a new release tag"
+            exit 1
           fi
           echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
           echo "Upstream ${upstream_tag}; release ${release_tag}"
@@ -94,15 +121,16 @@ jobs:
       - name: go test
         run: go test -race -count=1 ./...
 
+  # Pull requests: build and smoke-test only, without write access to packages.
   build:
+    if: needs.prepare.outputs.publish != 'true'
     needs: [prepare, test]
     name: Build & smoke-test (${{ matrix.suffix }})
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
-    strategy:
+    strategy: &build-strategy
       fail-fast: false
       matrix:
         include:
@@ -112,7 +140,7 @@ jobs:
           - platform: linux/arm64
             runs_on: ubuntu-24.04-arm
             suffix: arm64
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -142,7 +170,7 @@ jobs:
             'command -v su-exec >/dev/null && command -v ffmpeg >/dev/null && command -v yq >/dev/null && test -x /docker-run.sh'
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: needs.prepare.outputs.publish == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -150,7 +178,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push image by digest
-        if: github.event_name != 'pull_request'
+        if: needs.prepare.outputs.publish == 'true'
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -166,7 +194,7 @@ jobs:
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
 
       - name: Export digest
-        if: github.event_name != 'pull_request'
+        if: needs.prepare.outputs.publish == 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
@@ -174,7 +202,7 @@ jobs:
           touch "${{ runner.temp }}/digests/${DIGEST#sha256:}"
 
       - name: Upload digest artifact
-        if: github.event_name != 'pull_request'
+        if: needs.prepare.outputs.publish == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.suffix }}
@@ -182,9 +210,22 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Releases: the same steps, then the image is pushed by digest.
+  build-release:
+    if: needs.prepare.outputs.publish == 'true'
+    needs: [prepare, test]
+    name: Build, smoke-test & push (${{ matrix.suffix }})
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy: *build-strategy
+    steps: *build-steps
+
   publish:
-    if: github.event_name != 'pull_request'
-    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true' && github.ref == 'refs/heads/patched'
+    needs: [prepare, build-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -218,6 +259,14 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            echo "::error::Tag ${RELEASE_TAG} already exists, not publishing"
+            exit 1
+          fi
+          if docker buildx imagetools inspect "${IMAGE_REPO}:${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::Image ${IMAGE_REPO}:${RELEASE_TAG} already exists, not publishing"
+            exit 1
+          fi
           short_sha="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           refs=()
           for f in "${{ runner.temp }}/digests/"*; do
@@ -243,10 +292,9 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if ! git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
-            git tag "${RELEASE_TAG}" "${GITHUB_SHA}"
-            git push origin "refs/tags/${RELEASE_TAG}"
-          fi
+          # Fails if the tag appeared since the check above.
+          git tag "${RELEASE_TAG}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${RELEASE_TAG}"
           if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             notes="$(printf 'Multi-arch build of upstream main (after `%s`) with the patches in `.fork-kit.toml`.\n\n**Image**\n```text\n%s:%s@%s\n```\n' \
               "${UPSTREAM_TAG}" "${IMAGE_REPO}" "${RELEASE_TAG}" "${MANIFEST_DIGEST}")"
