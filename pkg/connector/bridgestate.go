@@ -139,6 +139,19 @@ func (gc *GMClient) FillBridgeState(state status.BridgeState) status.BridgeState
 	return state
 }
 
+// authRecoveryExhaustedCode is the bridge state error for libgm giving up on credentials Google kept rejecting
+// (libgm.ErrAuthRecoveryExhausted).
+func authRecoveryExhaustedCode(err error, googleAccount bool) status.BridgeStateErrorCode {
+	switch {
+	case errors.Is(err, libgm.ErrNoEmailInConfig):
+		return GMLoggedOutNoEmailInConfig
+	case googleAccount:
+		return GMNotLoggedInCanReauth
+	default:
+		return GMNotLoggedIn
+	}
+}
+
 // listenErrorCode is the bridge state error for a temporary long polling error.
 func listenErrorCode(err error) status.BridgeStateErrorCode {
 	if errors.Is(err, libgm.ErrAuthRecovering) {
