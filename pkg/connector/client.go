@@ -154,10 +154,12 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 	if err != nil {
 		return err
 	}
+	gcli.NewClient()
 	login.Client = gcli
 	return nil
 }
 
+// newGMClient creates the client of login without its libgm client, which NewClient creates.
 func (gc *GMConnector) newGMClient(ctx context.Context, login *bridgev2.UserLogin, meta *UserLoginMetadata) (*GMClient, error) {
 	gcli := &GMClient{
 		Main:      gc,
@@ -193,7 +195,6 @@ func (gc *GMConnector) newGMClient(ctx context.Context, login *bridgev2.UserLogi
 		gcli.dmsByPhone[conv.PhoneNumber] = conv
 		gcli.dmsByConv[conv.PortalID] = conv
 	}
-	gcli.NewClient()
 	return gcli, nil
 }
 

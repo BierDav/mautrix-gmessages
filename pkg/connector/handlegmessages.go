@@ -105,7 +105,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		go gc.hackyResetActive()
 	case *events.PingFailed:
 		if errors.Is(evt.Error, events.ErrRequestedEntityNotFound) {
-			go gc.invalidateSession(ctx, status.BridgeState{
+			go gc.invalidateSession(ctx, gc.sessionRef(), status.BridgeState{
 				StateEvent: status.StateBadCredentials,
 				Error:      GMUnpaired404,
 				UserAction: status.UserActionRelogin,
@@ -124,7 +124,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		}
 	case *gmproto.RevokePairData:
 		log.Info().Any("revoked_device", evt.GetRevokedDevice()).Msg("Got pair revoked event")
-		go gc.invalidateSession(ctx, status.BridgeState{
+		go gc.invalidateSession(ctx, gc.sessionRef(), status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      GMUnpaired,
 			UserAction: status.UserActionRelogin,
@@ -132,6 +132,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		//go gc.sendMarkdownBridgeAlert(ctx, true, "Unpaired from Google Messages. Log in again to continue using the bridge.")
 	case *events.GaiaLoggedOut:
 		log.Info().Msg("Got gaia logout event")
+		ref := gc.sessionRef()
 		go func() {
 			state := status.BridgeState{
 				StateEvent: status.StateBadCredentials,
@@ -145,7 +146,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 				log.Info().Msg("Another phone is registered on the Google account")
 				state.Error = GMUnpairedOtherPhone
 			}
-			gc.invalidateSession(ctx, state, true, false)
+			gc.invalidateSession(ctx, ref, state, true, false)
 		}()
 		//go gc.sendMarkdownBridgeAlert(ctx, true, "Unpaired from Google Messages. Log in again to continue using the bridge.")
 	case *events.AuthTokenRefreshed:
@@ -508,32 +509,37 @@ func (gc *GMClient) invalidateSessionIfCredentialError(ctx context.Context, err 
 		Info:       map[string]any{"go_error": err.Error()},
 	}
 	var httpErr events.HTTPError
+	var cookiesRejected *libgm.CookiesRejectedError
+	ref := gc.sessionRef()
 	switch {
 	case errors.Is(err, libgm.ErrAuthRecoveryExhausted):
-		googleAccount := gc.Meta.Session.IsGoogleAccount()
+		googleAccount := ref.session.IsGoogleAccount()
+		if errors.As(err, &cookiesRejected) {
+			ref.cookieVersion = &cookiesRejected.Version
+		}
 		state.Error = authRecoveryExhaustedCode(err, googleAccount)
 		// A Google account session needs new cookies and can keep its pairing. A QR pairing has no cookies:
 		// Google rejected the pairing itself, so drop it, or the session would still look logged in and retry
 		// the rejected pairing after a restart. The phone identity in the login metadata stays for re-login.
-		go gc.invalidateSession(ctx, state, !googleAccount, googleAccount)
+		go gc.invalidateSession(ctx, ref, state, !googleAccount, googleAccount)
 	case errors.Is(err, events.ErrRequestedEntityNotFound):
 		state.Error = GMUnpaired404
-		go gc.invalidateSession(ctx, state, true, false)
+		go gc.invalidateSession(ctx, ref, state, true, false)
 	case errors.Is(err, libgm.ErrPairingKeysRejected):
 		state.Error = GMUnpairedKeysRejected
-		go gc.invalidateSession(ctx, state, true, false)
+		go gc.invalidateSession(ctx, ref, state, true, false)
 	case errors.Is(err, events.ErrInvalidCredentials):
 		state.Error = GMLoggedOutInvalidCreds
-		go gc.invalidateSession(ctx, state, false, true)
+		go gc.invalidateSession(ctx, ref, state, false, true)
 	case errors.Is(err, libgm.ErrPairingPermissionDenied):
 		state.Error = GMUnpaired403
-		go gc.invalidateSession(ctx, state, true, false)
+		go gc.invalidateSession(ctx, ref, state, true, false)
 	case errors.As(err, &httpErr) && httpErr.Action == "polling" && httpErr.Resp.StatusCode == http.StatusUnauthorized:
 		state.Error = GMLoggedOut401
-		if isWorkspaceEmail(gc.Meta.Session.Mobile.GetSourceID()) {
+		if isWorkspaceEmail(ref.session.Mobile.GetSourceID()) {
 			state.Error = GMLoggedOutWorkspaceSession
 		}
-		go gc.invalidateSession(ctx, state, false, true)
+		go gc.invalidateSession(ctx, ref, state, false, true)
 	default:
 		return false
 	}
@@ -545,10 +551,32 @@ func isWorkspaceEmail(email string) bool {
 	return ok && domain != "gmail.com" && domain != "googlemail.com"
 }
 
-func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeState, deletePairing, deleteCookies bool) {
+// sessionRef is the session an invalidation is about.
+type sessionRef struct {
+	session *libgm.AuthData
+	// cookieVersion, if set, is the version of the cookies Google rejected.
+	cookieVersion *uint64
+}
+
+func (gc *GMClient) sessionRef() sessionRef {
+	return sessionRef{session: gc.Meta.currentSession()}
+}
+
+// invalidateSession drops the pairing and/or the cookies of the session in ref and sends state. It does
+// nothing if the login's session changed since ref was taken (a re-login or another invalidation), or if the
+// cookies changed since Google rejected them, so a late invalidation can't drop newer credentials.
+func (gc *GMClient) invalidateSession(ctx context.Context, ref sessionRef, state status.BridgeState, deletePairing, deleteCookies bool) {
 	gc.sessionLock.Lock()
 	defer gc.sessionLock.Unlock()
 	if gc.replaced.Load() || gc.Meta.Session == nil {
+		return
+	} else if gc.Meta.Session != ref.session {
+		zerolog.Ctx(ctx).Debug().Msg("Not invalidating a session that was replaced since")
+		return
+	} else if ref.cookieVersion != nil && ref.session.CookiesVersion() != *ref.cookieVersion {
+		// The polling gave up, but the session has other cookies by now: connect again to check them.
+		zerolog.Ctx(ctx).Info().Msg("Not dropping cookies that changed since Google rejected them, reconnecting")
+		go gc.reconnect(gc.UserLogin.Log.WithContext(gc.Main.br.BackgroundCtx))
 		return
 	}
 	if gc.Meta.Session.IsGoogleAccount() && deleteCookies && (state.Error == GMLoggedOut401 || state.Error == GMLoggedOutInvalidCreds) {
@@ -604,7 +632,7 @@ func (gc *GMClient) checkPairedPhone() {
 		log.Debug().Msg("Paired phone is no longer registered, but the phone responded or the client was replaced")
 	} else {
 		log.Warn().Msg("Paired phone is no longer registered on the Google account")
-		gc.invalidateSession(ctx, status.BridgeState{
+		gc.invalidateSession(ctx, sessionRef{session: cli.AuthData}, status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      GMPairedPhoneGone,
 			UserAction: status.UserActionRelogin,
