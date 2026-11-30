@@ -23,17 +23,22 @@ import (
 	"unicode"
 )
 
-// NormalizeE164 turns a phone number into E.164 (+4366…). It accepts numbers with a leading +
-// or 00, and national numbers with a single leading 0 when defaultCountryCode (digits, no +) is
-// set. Spaces, dashes, dots, slashes and parentheses are ignored. Anything else (short codes,
-// alphanumeric senders, emails, bare digits without a prefix) can't be normalized and returns false.
+// NormalizeE164 turns a phone number into E.164 (+4366…) with the contract's rules (GmNumbers.e164
+// on the phone):
+//
+//  1. A number with anything but digits, whitespace and + - ( ) . / can't be normalized
+//     (alphanumeric senders).
+//  2. + or 00 followed by 8 to 15 digits, not starting with 0: + and the digits. Any other number
+//     starting with + or 00 can't be normalized.
+//  3. 6 digits or fewer: a short code, can't be normalized.
+//  4. A national number with a trunk 0: the 0 replaced by defaultCountryCode (digits, no +), if
+//     that is set. The phone tries libphonenumber first, which the bridge doesn't have, so other
+//     national numbers (without a trunk 0) can't be normalized here.
 func NormalizeE164(number, defaultCountryCode string) (string, bool) {
 	var b strings.Builder
-	for _, r := range strings.TrimSpace(number) {
+	for _, r := range number {
 		switch {
-		case r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case r == '+' && b.Len() == 0:
+		case r >= '0' && r <= '9', r == '+':
 			b.WriteRune(r)
 		case r == '-' || r == '.' || r == '/' || r == '(' || r == ')' || unicode.IsSpace(r):
 			// formatting
@@ -42,20 +47,24 @@ func NormalizeE164(number, defaultCountryCode string) (string, bool) {
 		}
 	}
 	cleaned := b.String()
-	var digits string
-	switch {
-	case strings.HasPrefix(cleaned, "+"):
-		digits = cleaned[1:]
-	case strings.HasPrefix(cleaned, "00"):
-		digits = cleaned[2:]
-	case strings.HasPrefix(cleaned, "0") && defaultCountryCode != "" && isDigits(defaultCountryCode):
-		digits = defaultCountryCode + cleaned[1:]
-	default:
+	if strings.HasPrefix(cleaned, "+") || strings.HasPrefix(cleaned, "00") {
+		digits := strings.TrimPrefix(cleaned, "+")
+		if len(digits) == len(cleaned) {
+			digits = cleaned[2:]
+		}
+		if len(digits) < 8 || len(digits) > 15 || digits[0] == '0' || !isDigits(digits) {
+			return "", false
+		}
+		return "+" + digits, true
+	}
+	if !isDigits(cleaned) || len(cleaned) <= 6 {
 		return "", false
 	}
-	// E.164 numbers have at most 15 digits, and no country code starts with 0. Real numbers have
-	// at least 7 digits including the country code; shorter ones are short codes.
-	if len(digits) < 7 || len(digits) > 15 || digits[0] == '0' || !isDigits(digits) {
+	if cleaned[0] != '0' || !isDigits(defaultCountryCode) {
+		return "", false
+	}
+	digits := defaultCountryCode + cleaned[1:]
+	if len(digits) > 15 || digits[0] == '0' {
 		return "", false
 	}
 	return "+" + digits, true
@@ -74,7 +83,8 @@ func isDigits(s string) bool {
 }
 
 // CanonicalNumber returns what HashNumber hashes: the number in E.164 if it can be normalized,
-// else the number as given, lower-cased, without whitespace.
+// else the number as given, lower-cased, without whitespace (so "BANK-ALERT" is "bank-alert" and
+// "Spusu Info" is "spusuinfo").
 func CanonicalNumber(number, defaultCountryCode string) string {
 	if e164, ok := NormalizeE164(number, defaultCountryCode); ok {
 		return e164
