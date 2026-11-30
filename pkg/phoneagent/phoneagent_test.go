@@ -397,12 +397,14 @@ garbage
 {"id":"4","time":4,"event":"message","topic":"t","message":"second"}
 `
 	var got []string
-	lastID, err := readStream(strings.NewReader(stream), func(msg *NtfyMessage) {
+	var lines int
+	lastID, err := readStream(strings.NewReader(stream), func() { lines++ }, func(msg *NtfyMessage) {
 		got = append(got, msg.Message)
 	})
 	assert.Equal(t, "4", lastID)
 	assert.Error(t, err)
 	assert.Equal(t, []string{`{"v":1}`, "second"}, got)
+	assert.Equal(t, 6, lines, "every line counts as a sign of life")
 }
 
 func TestTopicURL(t *testing.T) {
