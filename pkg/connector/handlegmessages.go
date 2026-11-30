@@ -581,9 +581,17 @@ func (gc *GMClient) invalidateSession(ctx context.Context, ref sessionRef, state
 	// Disconnect first: it ends libgm's session generation, so that no request still in flight can change
 	// the credentials (e.g. install rotated cookies) after the check below or bring back the ones dropped.
 	gc.disconnect()
+	// Not ctx: the disconnect above cancels the connection's context, and what follows has to be saved.
+	saveCtx, cancel := context.WithTimeout(log.WithContext(gc.Main.br.BackgroundCtx), 30*time.Second)
+	defer cancel()
 	if ref.cookieVersion != nil && ref.session.CookiesVersion() != *ref.cookieVersion {
-		// The polling gave up, but the session has other cookies by now: connect again to check them.
+		// The polling gave up, but the session has other cookies by now: connect again to check them. A
+		// response that installed them after the disconnect stopped the session saver had its cookie update
+		// event dropped, so save them here, or the database keeps the rejected ones for the next start.
 		log.Info().Msg("Not dropping cookies that changed since Google rejected them, reconnecting")
+		if err := gc.saveLogin(saveCtx); err != nil {
+			log.Err(err).Msg("Failed to save the newer cookies before reconnecting")
+		}
 		go gc.reconnect(gc.UserLogin.Log.WithContext(gc.Main.br.BackgroundCtx))
 		return
 	}
@@ -599,12 +607,8 @@ func (gc *GMClient) invalidateSession(ctx context.Context, ref sessionRef, state
 	} else {
 		panic(fmt.Errorf("invalid invalidateSession call with both deletePairing and deleteCookies set to false"))
 	}
-	// Not ctx: the disconnect above cancels the connection's context, and the invalidation has to be saved,
-	// or a restart would load the dropped credentials again.
-	saveCtx, cancel := context.WithTimeout(log.WithContext(gc.Main.br.BackgroundCtx), 30*time.Second)
-	err := gc.saveLogin(saveCtx)
-	cancel()
-	if err != nil {
+	// The invalidation has to be saved, or a restart would load the dropped credentials again.
+	if err := gc.saveLogin(saveCtx); err != nil {
 		log.Err(err).Msg("Failed to save user login after invalidating session")
 	}
 	if deletePairing {

@@ -318,3 +318,29 @@ func TestInvalidationWithConnectionContextIsSaved(t *testing.T) {
 	require.Error(t, ctx.Err(), "the invalidation didn't end the connection")
 	require.False(t, f.savedMetadata().Session.HasPairing(), "the dropped pairing wasn't saved")
 }
+
+// Fourth review, finding 1: cookies that a response still in flight installs after the disconnect stopped the
+// session saver (so their cookie update event is dropped) but before libgm's session ended are saved before
+// the login reconnects, so a restart doesn't load the rejected ones.
+func TestCookieInvalidationSavesCookiesRotatedAfterSaverStopped(t *testing.T) {
+	f := newReloginFixture(t)
+	session := googleSession("old-cookie")
+	_, err := f.old.replaceLoginSession(f.ctx, session, false, "", "", true)
+	require.NoError(t, err)
+	next := f.login.Client.(*GMClient)
+	rejected := session.CookiesVersion()
+	// The saver is stopped (flushing the pending save of the old cookies), then a response installs new ones.
+	next.stopSessionSave()
+	require.Equal(t, "old-cookie", f.savedMetadata().Session.Cookies["SID"])
+	session.SetCookies(map[string]string{"SID": "rotated-cookie"})
+	next.scheduleSessionSave("cookies updated")
+
+	exhausted := errors.Join(libgm.ErrAuthRecoveryExhausted, &libgm.CookiesRejectedError{Version: rejected})
+	require.True(t, next.invalidateSessionIfCredentialError(f.ctx, exhausted))
+	require.Eventually(t, func() bool {
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		return len(f.connects) == 2
+	}, time.Second, time.Millisecond, "the login didn't reconnect")
+	require.Equal(t, "rotated-cookie", f.savedMetadata().Session.Cookies["SID"])
+}
