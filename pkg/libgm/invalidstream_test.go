@@ -24,7 +24,7 @@ func TestLongPollReportsRepeatedInvalidStreams(t *testing.T) {
 	cli, rec := newTestGoogleClient(t, fake)
 	cli.Logger = zerolog.Nop()
 	done := make(chan bool, 1)
-	go func() { done <- cli.doLongPoll(context.Background(), true, false, nil) }()
+	go func() { done <- cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil) }()
 	isStreamInvalid := func(evt any) bool {
 		temp, ok := evt.(*events.ListenTemporaryError)
 		return ok && errors.Is(temp.Error, ErrLongPollStreamInvalid)

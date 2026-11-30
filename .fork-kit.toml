@@ -22,21 +22,27 @@ ignore = [
 
 [[patch]]
 id = "auth-recovery"
-summary = "A 401 on long polling or a request is retried after refreshing the credentials (cookie rotation, tachyon token, config probe); the session is declared logged out only after the refresh is rejected repeatedly over a bounded window"
+summary = "Retry rejected credentials after cookie rotation, token refresh and a config probe. Confirm SESSION_COOKIE_INVALID when the recovery of two checks at least 25 seconds apart is rejected conclusively (token refresh or config probe 401/403) for the cookies the rejected request carried and the session still has, and keep the longer retry window for ambiguous failures. The give-up counters are about one cookie version and start over when the cookies change. Long polling, its retries, post-connect requests and recoveries are bound to the session they started in, and Reconnect only replaces the connection of a connected client in the caller's session."
 paths = [
+  "go.mod",
+  "go.sum",
   "pkg/libgm/authrecovery.go",
   "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/authsession_test.go",
   "pkg/libgm/cookies.go",
   "pkg/libgm/client.go",
   "pkg/libgm/http.go",
   "pkg/libgm/longpoll.go",
+  "pkg/libgm/pair.go",
+  "pkg/libgm/pair_google.go",
   "pkg/libgm/session_handler.go",
+  "pkg/libgm/sessionbound_test.go",
   "pkg/libgm/util/paths.go",
   "pkg/connector/bridgestate.go",
   "pkg/connector/client.go",
   "pkg/connector/handlegmessages.go",
 ]
-tests = ["pkg/libgm/authrecovery_test.go"]
+tests = ["pkg/libgm/authrecovery_test.go", "pkg/libgm/authsession_test.go", "pkg/libgm/sessionbound_test.go"]
 upstream = "none"
 
 [[patch]]
@@ -52,7 +58,33 @@ paths = [
   "pkg/connector/handlegmessages.go",
   "pkg/connector/login.go",
 ]
-tests = ["pkg/libgm/cookies_test.go"]
+tests = ["pkg/libgm/cookies_test.go", "pkg/connector/sessionsave_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "relogin"
+summary = "Expose QR pairing and replace the auth session in place for QR and Google account re-login, preserving the login and portal IDs. A new pairing must match the login's phone ID for that pairing method; the first switch of method asks the user to confirm before pairing and records the new phone ID. Logins of a known phone (by ID or recorded phone ID) are re-authenticated in place, phones of other logins are refused, and the check is serialized with the write. The swap is serialized with deletion, keeps the metadata object, and a replaced client can't save or act."
+paths = [
+  "pkg/connector/login.go",
+  "pkg/connector/login_test.go",
+  "pkg/connector/relogin.go",
+  "pkg/connector/relogin_test.go",
+  "pkg/connector/chatinfo.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/push.go",
+  "pkg/connector/reactivate.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/dbmeta.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/l10n.go",
+  "pkg/connector/phoneagent.go",
+  "pkg/connector/sessionsave.go",
+  "pkg/connector/sessionsave_test.go",
+  "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/client.go",
+]
+tests = ["pkg/connector/login_test.go", "pkg/connector/relogin_test.go", "pkg/libgm/authrecovery_test.go"]
 upstream = "none"
 
 [[patch]]

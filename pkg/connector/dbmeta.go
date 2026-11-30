@@ -129,6 +129,8 @@ type UserLoginMetadata struct {
 	Settings           UserSettings                `json:"settings"`
 	PhoneCheckedAt     jsontime.Unix               `json:"phone_checked_at,omitzero"`
 	IDPrefix           string                      `json:"id_prefix"`
+	QRPhoneID          string                      `json:"qr_phone_id,omitempty"`
+	GooglePhoneID      string                      `json:"google_phone_id,omitempty"`
 	PushKeys           *PushKeys                   `json:"push_keys"`
 }
 
@@ -189,7 +191,15 @@ func (ulm *UserLoginMetadata) CopyFrom(other any) {
 	if !ok || otherULM == nil {
 		panic(fmt.Errorf("invalid type %T provided to UserLoginMetadata.CopyFrom", other))
 	}
+	ulm.lock.Lock()
+	defer ulm.lock.Unlock()
 	ulm.Session = otherULM.Session
+	if otherULM.QRPhoneID != "" {
+		ulm.QRPhoneID = otherULM.QRPhoneID
+	}
+	if otherULM.GooglePhoneID != "" {
+		ulm.GooglePhoneID = otherULM.GooglePhoneID
+	}
 }
 
 func (ulm *UserLoginMetadata) MarshalJSON() ([]byte, error) {
@@ -211,7 +221,16 @@ func (ulm *UserLoginMetadata) clearUnlocked() {
 	ulm.SIMMetadata = nil
 	ulm.Settings = UserSettings{}
 	ulm.IDPrefix = ""
+	ulm.QRPhoneID = ""
+	ulm.GooglePhoneID = ""
 	ulm.PushKeys = nil
+}
+
+// currentSession returns the session, which a re-login may replace concurrently.
+func (ulm *UserLoginMetadata) currentSession() *libgm.AuthData {
+	ulm.lock.RLock()
+	defer ulm.lock.RUnlock()
+	return ulm.Session
 }
 
 func (ulm *UserLoginMetadata) AddSelfParticipantID(id string) bool {

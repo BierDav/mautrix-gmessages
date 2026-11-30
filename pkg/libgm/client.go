@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,9 @@ type AuthData struct {
 	PairingID   uuid.UUID `json:"pairing_id,omitempty"`
 
 	Cookies map[string]string `json:"cookies,omitempty"`
+	// cookieVersion changes whenever a session cookie (see sessionCookies) changes, so the auth recovery can
+	// tell whether a rejection was about the cookies the session holds now.
+	cookieVersion uint64
 
 	// lock guards every field above once the auth data is in use by a client. Code that changes a field
 	// while a client may be running (token refreshes, cookie updates, clearing the pairing) holds it for
@@ -67,7 +71,34 @@ func (ad *AuthData) MarshalJSON() ([]byte, error) {
 func (ad *AuthData) SetCookies(cookies map[string]string) {
 	ad.lock.Lock()
 	ad.Cookies = cookies
+	ad.cookieVersion++
 	ad.lock.Unlock()
+}
+
+// sessionCookies are the cookies that identify or authenticate the Google account session. Others, such as
+// SIDCC and __Secure-1PSIDCC, which Google updates on nearly every response, don't change which session a
+// request belongs to, so changing them doesn't change CookiesVersion.
+var sessionCookies = map[string]bool{
+	"SID": true, "HSID": true, "SSID": true, "APISID": true, "SAPISID": true,
+	"__Secure-1PSID": true, "__Secure-3PSID": true,
+	"__Secure-1PAPISID": true, "__Secure-3PAPISID": true,
+	"__Secure-1PSIDTS": true, "__Secure-3PSIDTS": true,
+	"OSID": true, "__Secure-OSID": true,
+}
+
+// CookiesVersion returns a value that changes whenever the cookies are replaced or a session cookie (one that
+// identifies or authenticates the session, such as SID or __Secure-1PSIDTS) changes.
+func (ad *AuthData) CookiesVersion() uint64 {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.cookieVersion
+}
+
+// tachyonTokenUsable reports whether the tachyon token hasn't expired yet, even if it's due for a refresh.
+func (ad *AuthData) tachyonTokenUsable(now time.Time) bool {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.TachyonAuthToken != nil && ad.TachyonExpiry.After(now)
 }
 
 func (ad *AuthData) CopyForRepair() *AuthData {
@@ -77,6 +108,31 @@ func (ad *AuthData) CopyForRepair() *AuthData {
 	newAD.DestPhoneID = ad.DestPhoneID
 	ad.lock.RUnlock()
 	return newAD
+}
+
+// CopyForReauth stages replacement cookies while keeping the existing pairing and its keys.
+// The fields shared with the old session are immutable once paired.
+func (ad *AuthData) CopyForReauth(cookies map[string]string) *AuthData {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	if ad.TachyonAuthToken == nil || ad.PairingID == uuid.Nil || ad.Mobile == nil || ad.Browser == nil {
+		return nil
+	}
+	return &AuthData{
+		RequestCrypto:    ad.RequestCrypto,
+		RefreshKey:       ad.RefreshKey,
+		Browser:          ad.Browser,
+		Mobile:           ad.Mobile,
+		TachyonAuthToken: ad.TachyonAuthToken,
+		TachyonExpiry:    ad.TachyonExpiry,
+		TachyonTTL:       ad.TachyonTTL,
+		WebEncryptionKey: ad.WebEncryptionKey,
+		SessionID:        ad.SessionID,
+		DestRegID:        ad.DestRegID,
+		DestPhoneID:      ad.DestPhoneID,
+		PairingID:        ad.PairingID,
+		Cookies:          maps.Clone(cookies),
+	}
 }
 
 func (ad *AuthData) ClearPairing() {
@@ -96,7 +152,7 @@ func (ad *AuthData) ClearPairing() {
 func (ad *AuthData) HasPairing() bool {
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
-	return ad.TachyonAuthToken != nil && ad.PairingID != uuid.Nil && ad.Mobile != nil
+	return ad.TachyonAuthToken != nil && ad.PairingID != uuid.Nil && ad.Mobile != nil && ad.Browser != nil
 }
 
 // tachyonToken returns the current tachyon auth token.
@@ -133,6 +189,32 @@ func (ad *AuthData) tachyonState() (browser *gmproto.Device, token []byte, expir
 func (ad *AuthData) AddCookiesToRequest(req *http.Request) {
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
+	ad.addCookiesToRequestLocked(req)
+}
+
+type sentCookiesKey struct{}
+
+// addCookiesToRequest adds the cookies like AddCookiesToRequest and returns req tagged with the version of
+// the cookies it carries, which sentCookiesVersion reads back from the error of its response.
+func (ad *AuthData) addCookiesToRequest(req *http.Request) *http.Request {
+	ad.lock.RLock()
+	version := ad.cookieVersion
+	ad.addCookiesToRequestLocked(req)
+	ad.lock.RUnlock()
+	return req.WithContext(context.WithValue(req.Context(), sentCookiesKey{}, version))
+}
+
+// sentCookiesVersion returns the version of the cookies sent with the request that err is the response of.
+func sentCookiesVersion(err error) (uint64, bool) {
+	var httpErr events.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Resp == nil || httpErr.Resp.Request == nil {
+		return 0, false
+	}
+	version, ok := httpErr.Resp.Request.Context().Value(sentCookiesKey{}).(uint64)
+	return version, ok
+}
+
+func (ad *AuthData) addCookiesToRequestLocked(req *http.Request) {
 	if ad.Cookies == nil {
 		return
 	}
@@ -168,14 +250,15 @@ func (ad *AuthData) updateCookiesFromResponseLocked(resp *http.Response) (change
 			changed = append(changed, cookie.Name)
 		}
 	}
+	if slices.ContainsFunc(changed, func(name string) bool { return sessionCookies[name] }) {
+		ad.cookieVersion++
+	}
 	return changed
 }
 
 func (ad *AuthData) HasCookies() bool {
 	if ad == nil {
 		return false
-	} else if !ad.IsGoogleAccount() {
-		return true
 	}
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
@@ -248,6 +331,16 @@ type Client struct {
 	// the one the request started in, so a request that was in flight when the session was logged out or
 	// invalidated can't bring the old credentials back. It's changed with AuthData.lock held.
 	sessionGen atomic.Uint64
+
+	// connLock serializes starting and stopping long polling (Connect, Reconnect, Disconnect), so that a loop
+	// is never started for a session that a concurrent Disconnect ended. It guards conn*.
+	connLock sync.Mutex
+	// connBase is the context of the current connection: set by Connect and cleared by Disconnect. Reconnect
+	// only works while it's set, so a client that was disconnected (or replaced) can't start polling again.
+	connBase context.Context
+	// connCancel cancels the context of the current long polling loop and the work that belongs to it
+	// (pinger, post-connect requests). Reconnect and Disconnect call it.
+	connCancel context.CancelFunc
 
 	GaiaHackyDeviceSwitcher int
 
@@ -353,7 +446,18 @@ func (c *Client) checkLoggedIn() error {
 	return nil
 }
 
-func (c *Client) startLongPolling(ctx context.Context) {
+// startLongPolling starts a long polling loop for session generation gen, with connLock held. base is the
+// context of the connection: the loop runs in a context derived from it that's cancelled when the loop is
+// replaced (Reconnect) or the client is disconnected. It fails if the client was disconnected after gen.
+func (c *Client) startLongPolling(base context.Context, gen uint64) error {
+	if c.sessionGen.Load() != gen {
+		return ErrClientDisconnected
+	}
+	if c.connCancel != nil {
+		c.connCancel()
+	}
+	ctx, cancel := context.WithCancel(base)
+	c.connBase, c.connCancel = base, cancel
 	c.bumpNextDataReceiveCheck(10 * time.Minute)
 
 	//webEncryptionKeyResponse, err := c.GetWebEncryptionKey()
@@ -361,14 +465,23 @@ func (c *Client) startLongPolling(ctx context.Context) {
 	//	return fmt.Errorf("failed to get web encryption key: %w", err)
 	//}
 	//c.updateWebEncryptionKey(webEncryptionKeyResponse.GetKey())
-	go c.doLongPoll(ctx, true, false, c.postConnect)
+	go c.doLongPoll(ctx, c.newListenerLocked(), true, false, c.postConnect)
 	c.sessionHandler.startAckInterval()
+	return nil
+}
+
+// connect starts the long polling of a new connection, unless the client was disconnected after gen.
+func (c *Client) connect(ctx context.Context, gen uint64) error {
+	c.connLock.Lock()
+	defer c.connLock.Unlock()
+	return c.startLongPolling(ctx, gen)
 }
 
 func (c *Client) Connect(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
+	gen := c.sessionGen.Load()
 	c.authFailures.resetSession(false)
 
 	// Refresh the auth token here rather than leaving it to the long polling loop, so that
@@ -381,8 +494,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		}
 		c.Logger.Warn().Err(err).Msg("Transient error refreshing auth token on connect, will retry in long polling loop")
 	}
-	c.startLongPolling(ctx)
-	return nil
+	return c.connect(ctx, gen)
 }
 
 // ConnectWithAuthRecovery connects an existing session like Connect, but a token refresh that Google rejects
@@ -398,6 +510,7 @@ func (c *Client) ConnectWithAuthRecovery(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
+	gen := c.sessionGen.Load()
 	noEmail := c.AuthData.IsGoogleAccount() && c.Config != nil && c.Config.GetDeviceInfo().GetEmail() == ""
 	c.authFailures.resetSession(noEmail)
 	err := c.refreshAuthTokenOpts(ctx, nil, false)
@@ -406,15 +519,14 @@ func (c *Client) ConnectWithAuthRecovery(ctx context.Context) error {
 	} else if err != nil {
 		c.Logger.Warn().Err(err).Msg("Error refreshing auth token on connect, will retry in long polling loop")
 	}
-	c.startLongPolling(ctx)
-	return nil
+	return c.connect(ctx, gen)
 }
 
 func (c *Client) ConnectBackground(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
-	cleanExit := c.doLongPoll(ctx, true, true, nil)
+	cleanExit := c.doLongPoll(ctx, c.newListener(), true, true, nil)
 	c.sessionHandler.sendAckRequest()
 	if !cleanExit {
 		return fmt.Errorf("polling exited uncleanly")
@@ -422,22 +534,53 @@ func (c *Client) ConnectBackground(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) postConnect() {
-	time.Sleep(2 * time.Second)
+// postConnectDelay is how long postConnect waits after the long polling connected. It's a variable so that
+// tests can shorten it.
+var postConnectDelay = 2 * time.Second
+
+// postConnect makes the session active after the long polling connected. ctx is the long polling loop's
+// context, bound to its session generation: postConnect stops once it's cancelled (the loop was replaced or
+// the client disconnected) or the client was disconnected after that generation, so it never sends requests
+// for a later session or a replaced loop.
+func (c *Client) postConnect(ctx context.Context) {
+	stopped := func() bool {
+		if _, err := c.requestGen(ctx); err != nil || ctx.Err() != nil {
+			c.Logger.Debug().Msg("Client was disconnected, stopping post-connect")
+			return true
+		}
+		return false
+	}
+	wait := func(d time.Duration) bool {
+		select {
+		case <-time.After(d):
+			return !stopped()
+		case <-ctx.Done():
+			return !stopped()
+		}
+	}
+	if !wait(postConnectDelay) {
+		return
+	}
 	if c.skipCount > 0 {
 		c.Logger.Warn().Int("skip_count", c.skipCount).Msg("Skip count is non-zero in postConnect, waiting longer")
 		for i := 0; i < 3 && c.skipCount > 0; i++ {
-			time.Sleep(1 * time.Second)
+			if !wait(1 * time.Second) {
+				return
+			}
 		}
 		if c.skipCount > 0 {
 			c.Logger.Warn().Int("skip_count", c.skipCount).Msg("Skip count is still non-zero")
 		}
 		c.triggerEvent(&events.HackySetActiveMayFail{})
 	}
-	ctx := c.Logger.WithContext(context.TODO())
+	if stopped() {
+		return
+	}
 	c.Logger.Debug().Msg("Sending acks before get updates request")
 	c.sessionHandler.sendAckRequest()
-	time.Sleep(1 * time.Second)
+	if !wait(1 * time.Second) {
+		return
+	}
 	c.Logger.Debug().Msg("Sending get updates request")
 	err := c.SetActiveSession(ctx)
 	if err != nil {
@@ -488,8 +631,15 @@ func (c *Client) Disconnect() {
 	if c == nil {
 		return
 	}
+	// Under connLock, so that a Reconnect (e.g. of the ping recovery) can't start polling again after this.
+	c.connLock.Lock()
 	c.endSessionGen()
+	if c.connCancel != nil {
+		c.connCancel()
+	}
+	c.connBase, c.connCancel = nil, nil
 	c.closeLongPolling()
+	c.connLock.Unlock()
 	c.authFailures.resetSession(false)
 	c.sessionHandler.stopAckInterval()
 	// Fail any requests that are still waiting for a response from the phone:
@@ -509,20 +659,55 @@ func (c *Client) IsLoggedIn() bool {
 		return false
 	}
 	browser, _ := c.AuthData.devices()
-	return browser != nil && c.AuthData.HasCookies()
+	return browser != nil && (!c.AuthData.IsGoogleAccount() || c.AuthData.HasCookies())
 }
 
+// Reconnect replaces the long polling connection of a connected client. If ctx is bound to a session
+// generation (like the contexts of the long polling loop), it only reconnects while the client is still in
+// that generation. It fails with ErrClientDisconnected if the client isn't connected (it was never connected,
+// or was disconnected since), so a late caller can't start polling for a client that was disconnected or
+// replaced.
 func (c *Client) Reconnect(ctx context.Context) error {
+	c.connLock.Lock()
+	gen, err := c.requestGen(ctx)
+	if err == nil && c.connBase == nil {
+		err = ErrClientDisconnected
+	}
+	if err != nil {
+		c.connLock.Unlock()
+		c.Logger.Debug().Err(err).Msg("Not reconnecting, the client was disconnected")
+		return err
+	}
 	c.closeLongPolling()
-	err := c.checkLoggedIn()
+	if err = c.checkLoggedIn(); err == nil {
+		err = c.startLongPolling(c.connBase, gen)
+	} else if c.connCancel != nil {
+		c.connCancel()
+		c.connCancel = nil
+	}
+	c.connLock.Unlock()
 	if err != nil {
 		c.Logger.Err(err).Msg("Failed to reconnect")
 		c.triggerEvent(&events.ListenFatalError{Error: fmt.Errorf("failed to reconnect: %w", err)})
 		return err
 	}
-	c.startLongPolling(ctx)
 	c.Logger.Debug().Msg("Successfully reconnected to server")
 	return nil
+}
+
+// connectAfterPairing replaces the long polling of a pairing that just finished (gen is its session
+// generation) with the connection of the logged-in session, unless the client was disconnected since.
+func (c *Client) connectAfterPairing(gen uint64) error {
+	if err := c.checkLoggedIn(); err != nil {
+		return err
+	}
+	c.connLock.Lock()
+	defer c.connLock.Unlock()
+	if c.sessionGen.Load() != gen {
+		return ErrClientDisconnected
+	}
+	c.closeLongPolling()
+	return c.startLongPolling(c.Logger.WithContext(context.TODO()), gen)
 }
 
 // endSessionGen starts a new session generation, so that requests started before it can no longer change
@@ -535,6 +720,32 @@ func (c *Client) endSessionGen() {
 	c.AuthData.lock.Lock()
 	c.sessionGen.Add(1)
 	c.AuthData.lock.Unlock()
+}
+
+type sessionGenContextKey struct{}
+
+// withSessionGen binds the requests made with ctx to session generation gen: they aren't sent, and the
+// credentials they bring back aren't stored, once the client was disconnected after gen.
+func withSessionGen(ctx context.Context, gen uint64) context.Context {
+	return context.WithValue(ctx, sessionGenContextKey{}, gen)
+}
+
+// bindSessionGen binds ctx to the current session generation, unless it's bound already.
+func (c *Client) bindSessionGen(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(sessionGenContextKey{}).(uint64); ok {
+		return ctx
+	}
+	return withSessionGen(ctx, c.sessionGen.Load())
+}
+
+// requestGen returns the session generation a request made with ctx belongs to: the one bound to ctx by
+// withSessionGen, or the current one. It fails if the bound generation has ended.
+func (c *Client) requestGen(ctx context.Context) (uint64, error) {
+	current := c.sessionGen.Load()
+	if gen, ok := ctx.Value(sessionGenContextKey{}).(uint64); ok && gen != current {
+		return gen, ErrClientDisconnected
+	}
+	return current, nil
 }
 
 // mutateAuthData calls fn with the auth data locked for writing, unless the client was disconnected after
@@ -585,9 +796,12 @@ func (c *Client) fetchConfig(ctx context.Context) (*gmproto.Config, error) {
 	req.Header.Set("sec-fetch-site", "same-origin")
 	req.Header.Del("x-user-agent")
 	req.Header.Del("origin")
-	c.AuthData.AddCookiesToRequest(req)
+	gen, err := c.requestGen(ctx)
+	if err != nil {
+		return nil, err
+	}
+	req = c.AuthData.addCookiesToRequest(req)
 
-	gen := c.sessionGen.Load()
 	resp, err := c.http.Do(req)
 	if resp != nil {
 		c.updateCookiesFromResponse(gen, resp)
@@ -683,9 +897,17 @@ func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
 	return c.refreshAuthTokenOpts(c.Logger.WithContext(context.TODO()), pushKeyOverride, false)
 }
 
+// RefreshAuthToken forces a token refresh to verify replacement Google account cookies.
+func (c *Client) RefreshAuthToken(ctx context.Context) error {
+	return c.refreshAuthTokenOpts(ctx, nil, true)
+}
+
 // refreshAuthTokenOpts refreshes the tachyon token if it expires soon, if push keys are given, or if force is set.
 func (c *Client) refreshAuthTokenOpts(ctx context.Context, pushKeyOverride *PushKeys, force bool) error {
-	gen := c.sessionGen.Load()
+	gen, err := c.requestGen(ctx)
+	if err != nil {
+		return err
+	}
 	browser, token, expiry := c.AuthData.tachyonState()
 	if browser == nil || (time.Until(expiry) > RefreshTachyonBuffer && pushKeyOverride == nil && !force) {
 		return nil
