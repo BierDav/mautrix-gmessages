@@ -90,6 +90,8 @@ type GMClient struct {
 	simRefreshRunning bool
 	simRefreshCtx     context.Context
 	simRefreshCancel  context.CancelFunc
+	// simRefreshFunc replaces refreshAllPortalSIMs in tests.
+	simRefreshFunc func(ctx context.Context)
 
 	simMismatchNoticed   *exsync.Set[string]
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]

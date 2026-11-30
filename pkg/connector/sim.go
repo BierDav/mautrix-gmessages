@@ -245,8 +245,15 @@ func (gc *GMClient) onSIMsChanged(_ context.Context) {
 	defer gc.simRefreshLock.Unlock()
 	gc.simRefreshPending = true
 	if gc.simRefreshRunning {
+		// The running loop picks it up, or if it was stopped, starts a new one as it exits
 		return
 	}
+	gc.startSIMRefreshLocked()
+}
+
+// startSIMRefreshLocked starts the refresh loop, on a new context if the last one was cancelled.
+// simRefreshLock must be held.
+func (gc *GMClient) startSIMRefreshLocked() {
 	if gc.simRefreshCtx == nil || gc.simRefreshCtx.Err() != nil {
 		log := gc.UserLogin.Log.With().Str("action", "refresh room SIMs").Logger()
 		gc.simRefreshCtx, gc.simRefreshCancel = context.WithCancel(log.WithContext(gc.Main.br.BackgroundCtx))
@@ -256,21 +263,35 @@ func (gc *GMClient) onSIMsChanged(_ context.Context) {
 }
 
 func (gc *GMClient) simRefreshLoop(ctx context.Context) {
+	refresh := gc.refreshAllPortalSIMs
+	if gc.simRefreshFunc != nil {
+		refresh = gc.simRefreshFunc
+	}
 	for {
 		gc.simRefreshLock.Lock()
-		if !gc.simRefreshPending || ctx.Err() != nil {
-			// Checked and cleared under the same lock as onSIMsChanged sets it, so no change is lost
+		// Checked and cleared under the same lock as onSIMsChanged sets it, so no change is lost
+		if ctx.Err() != nil {
+			gc.simRefreshRunning = false
+			if gc.simRefreshPending {
+				// A change arrived after stopSIMRefresh (i.e. after reconnecting) while this loop
+				// was still finishing: refresh on a new context
+				gc.startSIMRefreshLocked()
+			}
+			gc.simRefreshLock.Unlock()
+			return
+		} else if !gc.simRefreshPending {
 			gc.simRefreshRunning = false
 			gc.simRefreshLock.Unlock()
 			return
 		}
 		gc.simRefreshPending = false
 		gc.simRefreshLock.Unlock()
-		gc.refreshAllPortalSIMs(ctx)
+		refresh(ctx)
 	}
 }
 
-// stopSIMRefresh cancels a running SIM refresh, e.g. after logging out.
+// stopSIMRefresh cancels a running SIM refresh, e.g. after logging out. Changes not refreshed yet
+// are dropped; the first settings after connecting again refresh every room anyway.
 func (gc *GMClient) stopSIMRefresh() {
 	gc.simRefreshLock.Lock()
 	defer gc.simRefreshLock.Unlock()
@@ -278,12 +299,53 @@ func (gc *GMClient) stopSIMRefresh() {
 		gc.simRefreshCancel()
 		gc.simRefreshCtx, gc.simRefreshCancel = nil, nil
 	}
+	gc.simRefreshPending = false
 	// Refresh on the first settings after connecting again
 	gc.simRefreshedOnce.Store(false)
 }
 
 // simRefetchInterval spaces out the conversations fetched from the phone after a SIM list change.
 const simRefetchInterval = time.Second
+
+// simRoomUpdateTimeout is how long the SIM refresh waits for one room's update, so that a busy room
+// doesn't hold up the others.
+const simRoomUpdateTimeout = 10 * time.Second
+
+var errSIMRoomUpdateTimeout = errors.New("timed out waiting for the room SIM update")
+
+// waitBounded runs fn and waits until it returns, the context is done or the timeout passes. fn
+// keeps running in the background in the last two cases.
+func waitBounded(ctx context.Context, timeout time.Duration, fn func()) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errSIMRoomUpdateTimeout
+	}
+}
+
+// queueSIMUpdateBounded queues a SIM update like queueSIMUpdate, but stops waiting for it after
+// simRoomUpdateTimeout or when the context is done. It returns the context's error in that case.
+func (gc *GMClient) queueSIMUpdateBounded(ctx context.Context, portalKey networkid.PortalKey, info *bridgev2.ChatInfo) error {
+	err := waitBounded(ctx, simRoomUpdateTimeout, func() {
+		gc.queueSIMUpdate(portalKey, info)
+	})
+	if errors.Is(err, errSIMRoomUpdateTimeout) {
+		zerolog.Ctx(ctx).Warn().Stringer("portal_key", portalKey).
+			Msg("Room SIM update is taking long, continuing with the next room")
+		return nil
+	}
+	return err
+}
 
 func (gc *GMClient) refreshAllPortalSIMs(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
@@ -317,7 +379,9 @@ func (gc *GMClient) refreshAllPortalSIMs(ctx context.Context) {
 			}
 		}
 		if !portalSIMShown(state, gc.selectStateSIM(state)) {
-			gc.queueSIMUpdate(portal.PortalKey, gc.simChatInfo(portal, nil))
+			if gc.queueSIMUpdateBounded(ctx, portal.PortalKey, gc.simChatInfo(portal, nil)) != nil {
+				return
+			}
 			updated++
 		}
 	}
@@ -363,7 +427,7 @@ func (gc *GMClient) refreshConversationSIM(ctx context.Context, convID string) {
 		return
 	}
 	log.Debug().Str("default_outgoing_id", conv.GetDefaultOutgoingID()).Msg("Refreshing conversation SIM")
-	gc.queueSIMUpdate(gc.portalKeyForConv(conv), info)
+	_ = gc.queueSIMUpdateBounded(ctx, gc.portalKeyForConv(conv), info)
 }
 
 // existingPortalSIMChoice returns the SIM choice of a conversation's portal, if it exists.
