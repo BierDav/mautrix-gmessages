@@ -70,3 +70,61 @@ paths = [
 ]
 tests = ["pkg/connector/reactivate_test.go"]
 upstream = "none"
+
+[[patch]]
+id = "tombstone-notices"
+summary = "Bridge every tombstone as m.notice with generated text; bridge_tombstones: all|protocol|none"
+paths = [
+  "pkg/connector/tombstone.go",
+  "pkg/connector/tombstone_test.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/config.go",
+  "pkg/connector/config_test.go",
+  "pkg/connector/example-config.yaml",
+  "docs/sims-and-phone-agent.md",
+]
+tests = ["pkg/connector/tombstone_test.go", "pkg/connector/config_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "multi-sim"
+summary = "SIM fallback with notice, room SIM in topic and m.bridge, sim command, SIM on start-chat, split_dms_by_sim"
+paths = [
+  "pkg/connector/simselect.go",
+  "pkg/connector/simselect_test.go",
+  "pkg/connector/sim.go",
+  "pkg/connector/commands.go",
+  "pkg/connector/dbmeta.go",
+  "pkg/connector/client.go",
+  "pkg/connector/chatinfo.go",
+  "pkg/connector/chatsync.go",
+  "pkg/connector/chatsync_test.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/handlematrix.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/startchat.go",
+  "pkg/connector/config.go",
+  "pkg/connector/example-config.yaml",
+  "docs/sims-and-phone-agent.md",
+]
+tests = ["pkg/connector/simselect_test.go", "pkg/connector/chatsync_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "phone-agent"
+summary = "Optional link with the phone agent (Prism) over ntfy: SIM labels, missed-SMS resync, health, bridge state"
+paths = [
+  "pkg/phoneagent/**",
+  "pkg/connector/phoneagent.go",
+  "pkg/connector/phoneagent_test.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/backfill.go",
+  "pkg/connector/client.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/config.go",
+  "pkg/connector/example-config.yaml",
+  "docs/sims-and-phone-agent.md",
+]
+tests = ["pkg/phoneagent/phoneagent_test.go", "pkg/phoneagent/agent_test.go", "pkg/connector/phoneagent_test.go"]
+upstream = "none"

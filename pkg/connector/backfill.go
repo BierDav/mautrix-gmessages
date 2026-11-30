@@ -162,6 +162,9 @@ func (gc *GMClient) FetchMessages(ctx context.Context, params bridgev2.FetchMess
 		}
 		fetchResp.Messages = append(fetchResp.Messages, backfillMsg)
 		lastRawMsg = msg
+		// Only messages that are bridged count for missed-SMS detection: one skipped above (e.g.
+		// older than the anchor) may be exactly the one that's missing.
+		gc.recordSeenMessage(ctx, msg)
 	}
 	if len(fetchResp.Messages) == 0 {
 		return fetchResp, nil
