@@ -266,9 +266,9 @@ func (gc *GMClient) checkSIMMismatch(ctx context.Context, evt *phoneagent.SMSEve
 	if err != nil || portal == nil || portal.MXID == "" {
 		return
 	}
-	meta := portal.Metadata.(*PortalMetadata)
-	sel := gc.selectPortalSIM(meta)
-	if sel.SIM == nil || sel.SIM.ParticipantID == arrivedOn.ParticipantID || meta.SIMOverride != "" {
+	state := gc.portalSIMState(portal.Metadata.(*PortalMetadata))
+	sel := gc.selectStateSIM(state)
+	if sel.SIM == nil || sel.SIM.ParticipantID == arrivedOn.ParticipantID || state.Override != "" {
 		return
 	}
 	key := portal.PortalKey.String() + "|" + arrivedOn.ParticipantID + "|" + sel.SIM.ParticipantID
@@ -279,11 +279,15 @@ func (gc *GMClient) checkSIMMismatch(ctx context.Context, evt *phoneagent.SMSEve
 		Str("arrived_on", arrivedOn.ParticipantID).
 		Str("room_sim", sel.SIM.ParticipantID).
 		Msg("SMS arrived on another SIM than the room sends from")
-	gc.sendSIMNotice(ctx, portal, fmt.Sprintf(
+	sent := gc.sendSIMNotice(ctx, portal, fmt.Sprintf(
 		"This SMS arrived on SIM %d, %s, but replies go out from SIM %d, %s. Send `%s sim %d` to reply from SIM %d.",
 		arrivedOn.Index, arrivedOn.Describe(), sel.SIM.Index, sel.SIM.Describe(),
 		gc.Main.br.Config.CommandPrefix, arrivedOn.Index, arrivedOn.Index,
 	))
+	if !sent {
+		// Tell the room next time
+		gc.simMismatchNoticed.Remove(key)
+	}
 }
 
 // resyncMissedSMS resyncs the conversation of an SMS that Google Messages didn't deliver.

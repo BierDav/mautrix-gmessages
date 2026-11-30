@@ -206,10 +206,13 @@ func (gc *GMClient) wrapChatInfo(ctx context.Context, conv *gmproto.Conversation
 				meta.SendMode = conv.SendMode
 				changed = true
 			}
-			if meta.OutgoingID != conv.DefaultOutgoingID {
+			changed = gc.updatePortalSIMMeta(meta, func(meta *PortalMetadata) bool {
+				if meta.OutgoingID == conv.DefaultOutgoingID {
+					return false
+				}
 				meta.OutgoingID = conv.DefaultOutgoingID
-				changed = true
-			}
+				return true
+			}) || changed
 			if meta.LegacyStableID != "" {
 				meta.LegacyStableID = ""
 				changed = true
