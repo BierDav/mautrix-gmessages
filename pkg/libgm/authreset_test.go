@@ -106,7 +106,7 @@ func TestReloginAfterGiveUpSurvivesOne403(t *testing.T) {
 	})
 	cli, rec := newTestGoogleClient(t, fake)
 	cli.Logger = zerolog.Nop()
-	if cli.doLongPoll(context.Background(), true, false, nil) {
+	if cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil) {
 		t.Fatal("first session didn't give up")
 	}
 	assertExhausted(t, rec)
@@ -188,7 +188,7 @@ func TestAuthRecoveryDoesNotGiveUpOnUnconfirmedChecks(t *testing.T) {
 				cli.authFailures.resetSession(true)
 			}
 			done := make(chan bool, 1)
-			go func() { done <- cli.doLongPoll(context.Background(), true, false, nil) }()
+			go func() { done <- cli.doLongPoll(context.Background(), cli.newListener(), true, false, nil) }()
 			waitUntil(t, "repeated checks", func() bool { return fake.count(c.counted) >= 10 })
 			cli.closeLongPolling()
 			<-done

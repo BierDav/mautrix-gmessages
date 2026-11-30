@@ -80,6 +80,9 @@ func (s *SessionHandler) sendMessageNoResponse(ctx context.Context, params SendM
 }
 
 func (s *SessionHandler) postMessage(ctx context.Context, payload proto.Message) error {
+	// The request and the recovery after a rejection belong to the session it was sent in: a rejection that
+	// arrives after a disconnect doesn't start a recovery for the next session.
+	ctx = s.client.bindSessionGen(ctx)
 	url := util.SendMessageURL
 	if s.client.AuthData.HasCookies() {
 		url = util.SendMessageURLGoogle

@@ -33,7 +33,7 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c.AuthData.AddCookiesToRequest(req)
+	req = c.AuthData.addCookiesToRequest(req)
 	// The SAPISIDHASH that AddCookiesToRequest adds is for the Messages origin.
 	req.Header.Del("Authorization")
 	resp, err := c.http.Do(req)

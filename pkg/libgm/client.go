@@ -74,8 +74,8 @@ func (ad *AuthData) SetCookies(cookies map[string]string) {
 	ad.lock.Unlock()
 }
 
-// cookiesVersion returns a value that changes whenever the cookies change.
-func (ad *AuthData) cookiesVersion() uint64 {
+// CookiesVersion returns a value that changes whenever the cookies change.
+func (ad *AuthData) CookiesVersion() uint64 {
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
 	return ad.cookieVersion
@@ -176,6 +176,32 @@ func (ad *AuthData) tachyonState() (browser *gmproto.Device, token []byte, expir
 func (ad *AuthData) AddCookiesToRequest(req *http.Request) {
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
+	ad.addCookiesToRequestLocked(req)
+}
+
+type sentCookiesKey struct{}
+
+// addCookiesToRequest adds the cookies like AddCookiesToRequest and returns req tagged with the version of
+// the cookies it carries, which sentCookiesVersion reads back from the error of its response.
+func (ad *AuthData) addCookiesToRequest(req *http.Request) *http.Request {
+	ad.lock.RLock()
+	version := ad.cookieVersion
+	ad.addCookiesToRequestLocked(req)
+	ad.lock.RUnlock()
+	return req.WithContext(context.WithValue(req.Context(), sentCookiesKey{}, version))
+}
+
+// sentCookiesVersion returns the version of the cookies sent with the request that err is the response of.
+func sentCookiesVersion(err error) (uint64, bool) {
+	var httpErr events.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Resp == nil || httpErr.Resp.Request == nil {
+		return 0, false
+	}
+	version, ok := httpErr.Resp.Request.Context().Value(sentCookiesKey{}).(uint64)
+	return version, ok
+}
+
+func (ad *AuthData) addCookiesToRequestLocked(req *http.Request) {
 	if ad.Cookies == nil {
 		return
 	}
@@ -405,7 +431,8 @@ func (c *Client) startLongPolling(ctx context.Context) {
 	//	return fmt.Errorf("failed to get web encryption key: %w", err)
 	//}
 	//c.updateWebEncryptionKey(webEncryptionKeyResponse.GetKey())
-	go c.doLongPoll(ctx, true, false, c.postConnect)
+	listener := c.newListener()
+	go c.doLongPoll(ctx, listener, true, false, func() { c.postConnect(listener.gen) })
 	c.sessionHandler.startAckInterval()
 }
 
@@ -458,7 +485,7 @@ func (c *Client) ConnectBackground(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
-	cleanExit := c.doLongPoll(ctx, true, true, nil)
+	cleanExit := c.doLongPoll(ctx, c.newListener(), true, true, nil)
 	c.sessionHandler.sendAckRequest()
 	if !cleanExit {
 		return fmt.Errorf("polling exited uncleanly")
@@ -466,9 +493,27 @@ func (c *Client) ConnectBackground(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) postConnect() {
-	gen := c.sessionGen.Load()
-	time.Sleep(2 * time.Second)
+// postConnectDelay is how long postConnect waits after the long polling connected. It's a variable so that
+// tests can shorten it.
+var postConnectDelay = 2 * time.Second
+
+// postConnect makes the session active after the long polling of session generation gen connected. It stops
+// once the client was disconnected after gen, so it never sends requests for a later session.
+func (c *Client) postConnect(gen uint64) {
+	// Bound to the session that connected: after a disconnect, its requests (such as making this session
+	// the active one) are no longer sent.
+	ctx := withSessionGen(c.Logger.WithContext(context.TODO()), gen)
+	stopped := func() bool {
+		if c.sessionGen.Load() != gen {
+			c.Logger.Debug().Msg("Client was disconnected, stopping post-connect")
+			return true
+		}
+		return false
+	}
+	time.Sleep(postConnectDelay)
+	if stopped() {
+		return
+	}
 	if c.skipCount > 0 {
 		c.Logger.Warn().Int("skip_count", c.skipCount).Msg("Skip count is non-zero in postConnect, waiting longer")
 		for i := 0; i < 3 && c.skipCount > 0; i++ {
@@ -479,12 +524,15 @@ func (c *Client) postConnect() {
 		}
 		c.triggerEvent(&events.HackySetActiveMayFail{})
 	}
-	// Bound to the session that connected: after a disconnect, its requests (such as making this session
-	// the active one) are no longer sent.
-	ctx := withSessionGen(c.Logger.WithContext(context.TODO()), gen)
+	if stopped() {
+		return
+	}
 	c.Logger.Debug().Msg("Sending acks before get updates request")
 	c.sessionHandler.sendAckRequest()
 	time.Sleep(1 * time.Second)
+	if stopped() {
+		return
+	}
 	c.Logger.Debug().Msg("Sending get updates request")
 	err := c.SetActiveSession(ctx)
 	if err != nil {
@@ -592,6 +640,14 @@ func withSessionGen(ctx context.Context, gen uint64) context.Context {
 	return context.WithValue(ctx, sessionGenContextKey{}, gen)
 }
 
+// bindSessionGen binds ctx to the current session generation, unless it's bound already.
+func (c *Client) bindSessionGen(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(sessionGenContextKey{}).(uint64); ok {
+		return ctx
+	}
+	return withSessionGen(ctx, c.sessionGen.Load())
+}
+
 // requestGen returns the session generation a request made with ctx belongs to: the one bound to ctx by
 // withSessionGen, or the current one. It fails if the bound generation has ended.
 func (c *Client) requestGen(ctx context.Context) (uint64, error) {
@@ -654,7 +710,7 @@ func (c *Client) fetchConfig(ctx context.Context) (*gmproto.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.AuthData.AddCookiesToRequest(req)
+	req = c.AuthData.addCookiesToRequest(req)
 
 	resp, err := c.http.Do(req)
 	if resp != nil {
