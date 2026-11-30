@@ -102,12 +102,15 @@ func (c *Client) signInGaiaGetToken(ctx context.Context) (*gmproto.SignInGaiaRes
 	if err != nil {
 		return nil, err
 	}
-	c.updateTachyonAuthToken(resp.GetTokenData())
+	gen := c.sessionGen.Load()
+	c.updateTachyonAuthToken(gen, resp.GetTokenData())
 	device := resp.GetDeviceData().GetDeviceWrapper().GetDevice()
 	lowercaseDevice := proto.Clone(device).(*gmproto.Device)
 	lowercaseDevice.SourceID = strings.ToLower(device.SourceID)
-	c.AuthData.Mobile = lowercaseDevice
-	c.AuthData.Browser = device
+	c.mutateAuthData(gen, func(ad *AuthData) {
+		ad.Mobile = lowercaseDevice
+		ad.Browser = device
+	})
 	return resp, nil
 }
 

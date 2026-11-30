@@ -247,11 +247,11 @@ func (c *Client) buildStartUploadPayload() (string, error) {
 		AttachmentType: 1,
 		AuthData: &gmproto.AuthMessage{
 			RequestID:        uuid.NewString(),
-			TachyonAuthToken: c.AuthData.TachyonAuthToken,
+			TachyonAuthToken: c.AuthData.tachyonToken(),
 			Network:          c.AuthData.AuthNetwork(),
 			ConfigVersion:    util.ConfigMessage,
 		},
-		Mobile: c.AuthData.Mobile,
+		Mobile: c.AuthData.mobileDevice(),
 	}
 
 	protoDataBytes, err := proto.Marshal(protoData)
@@ -278,7 +278,7 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaID string, key []byte) 
 		},
 		AuthData: &gmproto.AuthMessage{
 			RequestID:        uuid.NewString(),
-			TachyonAuthToken: c.AuthData.TachyonAuthToken,
+			TachyonAuthToken: c.AuthData.tachyonToken(),
 			Network:          c.AuthData.AuthNetwork(),
 			ConfigVersion:    util.ConfigMessage,
 		},
