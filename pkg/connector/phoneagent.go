@@ -183,7 +183,7 @@ func (gc *GMClient) conversationHashes(convID string) []string {
 	dm := gc.dmsByConv[gc.MakePortalID(convID)]
 	gc.dmsLock.Unlock()
 	if dm != nil {
-		phone, _, _ := strings.Cut(dm.PhoneNumber, "|sim:")
+		phone, _ := splitDMDedupKey(dm.PhoneNumber)
 		return []string{agent.HashNumber(phone)}
 	}
 	return nil
