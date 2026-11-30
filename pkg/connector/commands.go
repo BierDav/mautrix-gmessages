@@ -1,0 +1,144 @@
+// mautrix-gmessages - A Matrix-Google Messages puppeting bridge.
+// Copyright (C) 2026 Tulir Asokan
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+package connector
+
+import (
+	"fmt"
+	"strings"
+
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/commands"
+)
+
+var cmdSIM = &commands.FullHandler{
+	Func: fnSIM,
+	Name: "sim",
+	Help: commands.HelpMeta{
+		Section:     commands.HelpSectionChats,
+		Description: "List the phone's SIMs, or choose the SIM this room sends from (`auto` follows the phone again). Start a chat on a SIM with `start-chat <number> sim:<n>`.",
+		Args:        "[_number or name_ | `auto`]",
+	},
+	RequiresLogin: true,
+}
+
+func (gc *GMConnector) registerCommands() {
+	proc, ok := gc.br.Commands.(*commands.Processor)
+	if !ok {
+		gc.br.Log.Warn().Type("processor_type", gc.br.Commands).Msg("Unknown command processor, not registering commands")
+		return
+	}
+	proc.AddHandlers(cmdSIM)
+}
+
+func commandClient(ce *commands.Event) *GMClient {
+	var login *bridgev2.UserLogin
+	if ce.Portal != nil && ce.Portal.Receiver != "" {
+		login = ce.Bridge.GetCachedUserLoginByID(ce.Portal.Receiver)
+		if login != nil && login.UserMXID != ce.User.MXID && !ce.User.Permissions.Admin {
+			login = nil
+		}
+	}
+	if login == nil {
+		login = ce.User.GetDefaultLogin()
+	}
+	if login == nil {
+		return nil
+	}
+	gc, _ := login.Client.(*GMClient)
+	return gc
+}
+
+func fnSIM(ce *commands.Event) {
+	gc := commandClient(ce)
+	if gc == nil {
+		ce.Reply("You're not logged in.")
+		return
+	}
+	list := gc.simList()
+	var meta *PortalMetadata
+	var current simSelection
+	if ce.Portal != nil {
+		if portalMeta, ok := ce.Portal.Metadata.(*PortalMetadata); ok && ce.Portal.Receiver == gc.UserLogin.ID {
+			meta = portalMeta
+			current = gc.selectPortalSIM(meta)
+		}
+	}
+	if len(ce.Args) == 0 {
+		reply := formatSIMList(list, current.SIM)
+		if meta != nil {
+			reply += "\n\n" + describeRoomSIM(meta, current)
+			reply += "\n\nUse `$cmdprefix sim <number>` to send from another SIM in this room, or `$cmdprefix sim auto` to follow the phone."
+		}
+		ce.Reply(reply)
+		return
+	} else if meta == nil {
+		ce.Reply("Use `$cmdprefix sim <number>` in a chat room to choose its SIM.")
+		return
+	}
+	arg := strings.Join(ce.Args, " ")
+	var setOverride func(meta *PortalMetadata) bool
+	var reply string
+	switch strings.ToLower(arg) {
+	case "auto", "default", "reset", "clear":
+		setOverride = func(meta *PortalMetadata) bool {
+			changed := meta.SIMOverride != "" || meta.SIMOverrideNumber != ""
+			meta.SIMOverride, meta.SIMOverrideNumber = "", ""
+			return changed
+		}
+		reply = "This room now sends from the SIM the phone uses for the conversation."
+	default:
+		entry, err := parseSIMChoice(list, arg)
+		if err != nil {
+			ce.Reply(capitalize(err.Error()) + ".\n\n" + formatSIMList(list, current.SIM))
+			return
+		} else if !entry.Active {
+			ce.Reply(fmt.Sprintf("SIM %d (%s) is not active on the phone.", entry.Index, entry.Describe()))
+			return
+		}
+		setOverride = func(meta *PortalMetadata) bool {
+			changed := meta.SIMOverride != entry.ParticipantID || meta.SIMOverrideNumber != entry.Number
+			meta.SIMOverride, meta.SIMOverrideNumber = entry.ParticipantID, entry.Number
+			return changed
+		}
+		reply = fmt.Sprintf("This room now sends from SIM %d, %s.", entry.Index, entry.Describe())
+	}
+	gc.queueSIMUpdate(ce.Portal.PortalKey, gc.simChatInfo(ce.Portal, setOverride))
+	ce.Reply(reply)
+}
+
+func describeRoomSIM(meta *PortalMetadata, sel simSelection) string {
+	if sel.SIM == nil {
+		if sel.Fallback {
+			return "This room's SIM is gone and no other SIM is active."
+		}
+		return "Google Messages hasn't reported which SIM this room uses yet."
+	}
+	desc := fmt.Sprintf("This room sends from SIM %d, %s (%s).", sel.SIM.Index, sel.SIM.Describe(), sel.Source)
+	if sel.Fallback {
+		desc += " " + sel.FallbackReason()
+	} else if meta.SIMOverride == "" {
+		desc += " It follows the SIM the phone uses for the conversation."
+	}
+	return desc
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}

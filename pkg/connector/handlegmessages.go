@@ -462,6 +462,10 @@ func (gc *GMClient) handleSettings(ctx context.Context, settings *gmproto.Settin
 	}
 	log := zerolog.Ctx(ctx)
 	changed := gc.Meta.SetSIMs(settings.SIMCards)
+	// Also refresh on the first settings after starting, as rooms may not show their SIM yet
+	if firstSettings := gc.simRefreshedOnce.CompareAndSwap(false, true); changed || firstSettings {
+		gc.onSIMsChanged(ctx)
+	}
 	newSettings := mergeSettings(gc.Meta.Settings, settings)
 	if !gc.Meta.Settings.Equal(newSettings) {
 		gc.Meta.Settings = newSettings
@@ -1505,6 +1509,9 @@ func (m *MessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Port
 			rcsStatusChanged = true
 		}
 	}
+	if info, ok := getTombstoneInfo(m.GetMessageStatus().GetStatus()); ok && info.SIMChange {
+		go m.g.refreshConversationSIM(context.WithoutCancel(ctx), m.ConversationID)
+	}
 	if rcsStatusChanged {
 		err := portal.Save(ctx)
 		if err != nil {
@@ -1618,6 +1625,9 @@ func (gc *GMClient) ConvertGoogleMessage(ctx context.Context, portal *bridgev2.P
 		mergedMeta.GlobalPartCount = textMeta.GlobalPartCount
 		mergedMeta.TextHash = textMeta.TextHash
 		mergedMeta.HasLinkPreview = textMeta.HasLinkPreview
+	}
+	if len(cm.Parts) > 0 && !isTombstone(status) {
+		gc.addProtocolInfo(ctx, portal, m.Message, cm.Parts[0])
 	}
 	if m.Data != nil && base64.StdEncoding.EncodedLen(len(m.Data)) < 8192 && len(cm.Parts) > 0 {
 		extra := cm.Parts[0].Extra
