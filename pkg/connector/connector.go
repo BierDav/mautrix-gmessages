@@ -25,12 +25,15 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/connector/gmdb"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
+	"go.mau.fi/mautrix-gmessages/pkg/phoneagent"
 )
 
 type GMConnector struct {
 	br     *bridgev2.Bridge
 	DB     *gmdb.GMDB
 	Config Config
+
+	phoneAgent *phoneagent.Agent
 }
 
 var _ bridgev2.NetworkConnector = (*GMConnector)(nil)
@@ -38,6 +41,7 @@ var _ bridgev2.NetworkConnector = (*GMConnector)(nil)
 func (gc *GMConnector) Init(bridge *bridgev2.Bridge) {
 	gc.DB = gmdb.New(bridge.ID, bridge.DB.Database, bridge.Log.With().Str("db_section", "gmessages").Logger())
 	gc.br = bridge
+	gc.registerCommands()
 
 	util.BrowserDetailsMessage.OS = gc.Config.DeviceMeta.OS
 	browserVal, ok := gmproto.BrowserType_value[gc.Config.DeviceMeta.Browser]

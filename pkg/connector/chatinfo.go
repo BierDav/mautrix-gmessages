@@ -184,7 +184,9 @@ func (gc *GMClient) wrapChatInfo(ctx context.Context, conv *gmproto.Conversation
 	if conv.GroupAvatarURL != "" {
 		avatar = gc.makeGroupAvatarFromURL(conv.GroupAvatarURL)
 	}
-	return &bridgev2.ChatInfo{
+	override, overrideNumber := gc.existingPortalSIMChoice(ctx, conv)
+	sel := selectSIM(gc.simList(), gc.agentSIMs(), override, overrideNumber, conv.DefaultOutgoingID)
+	info := &bridgev2.ChatInfo{
 		Name:        name,
 		UserBlocked: ptr.Ptr(conv.Status == gmproto.ConversationStatus_BLOCKED_FOLDER),
 		Members:     members,
@@ -212,9 +214,12 @@ func (gc *GMClient) wrapChatInfo(ctx context.Context, conv *gmproto.Conversation
 				meta.LegacyStableID = ""
 				changed = true
 			}
+			changed = gc.applyPortalSIM(ctx, portal, gc.selectPortalSIM(meta)) || changed
 			return
 		},
-	}, nil
+	}
+	gc.setSIMTopic(info, sel)
+	return info, nil
 }
 
 func (gc *GMClient) makeGroupAvatarFromURL(url string) *bridgev2.Avatar {

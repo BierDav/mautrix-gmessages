@@ -183,7 +183,20 @@ func (gc *GMClient) handleRemoteEcho(rawEvt bridgev2.RemoteMessage, dbMessage *d
 
 func (gc *GMClient) ConvertMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage, txnID networkid.TransactionID) (*gmproto.SendMessageRequest, error) {
 	portalMeta := msg.Portal.Metadata.(*PortalMetadata)
-	sim := gc.GetSIM(msg.Portal)
+	simSel := gc.selectPortalSIM(portalMeta)
+	if gc.applyPortalSIM(ctx, msg.Portal, simSel) {
+		if err := msg.Portal.Save(ctx); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to save portal after SIM change")
+		}
+	}
+	if simSel.Fallback {
+		zerolog.Ctx(ctx).Warn().
+			Str("wanted_sim_id", simSel.WantedID).
+			Str("sim_id", simSel.ParticipantID()).
+			Str("sim_source", string(simSel.Source)).
+			Msg("Room's SIM is unusable, sending from another SIM")
+	}
+	sim := simSel.Card()
 	conversationID, err := gc.conversationIDForPortal(ctx, msg.Portal)
 	if err != nil {
 		return nil, err
@@ -194,7 +207,7 @@ func (gc *GMClient) ConvertMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 			TmpID:                 string(txnID),
 			MessagePayloadContent: nil,
 			ConversationID:        conversationID,
-			ParticipantID:         portalMeta.OutgoingID,
+			ParticipantID:         simSel.ParticipantID(),
 			TmpID2:                string(txnID),
 		},
 		SIMPayload: sim.GetSIMData().GetSIMPayload(),
@@ -301,7 +314,7 @@ func (gc *GMClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2
 
 func (gc *GMClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (bridgev2.MatrixReactionPreResponse, error) {
 	return bridgev2.MatrixReactionPreResponse{
-		SenderID: gc.MakeUserID(msg.Portal.Metadata.(*PortalMetadata).OutgoingID),
+		SenderID: gc.MakeUserID(gc.selectPortalSIM(msg.Portal.Metadata.(*PortalMetadata)).ParticipantID()),
 		Emoji:    variationselector.FullyQualify(msg.Content.RelatesTo.Key),
 	}, nil
 }

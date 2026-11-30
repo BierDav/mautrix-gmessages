@@ -76,6 +76,9 @@ type GMClient struct {
 	phoneHasNoSIM          atomic.Bool
 	stallRecoveryRunning   atomic.Bool
 	phoneCheckRunning      atomic.Bool
+	simRefreshRunning      atomic.Bool
+	simRefreshAgain        atomic.Bool
+	simRefreshedOnce       atomic.Bool
 	lastConversationList   atomic.Int64
 	pushStreamGen          atomic.Uint64
 	pushStreamStart        atomic.Int64
@@ -302,5 +305,5 @@ func (gc *GMClient) IsThisUser(ctx context.Context, userID networkid.UserID) boo
 }
 
 func (gc *GMClient) GetSIM(portal *bridgev2.Portal) *gmproto.SIMCard {
-	return gc.Meta.GetSIM(portal.Metadata.(*PortalMetadata).OutgoingID)
+	return gc.selectPortalSIM(portal.Metadata.(*PortalMetadata)).Card()
 }
