@@ -61,6 +61,16 @@ type PortalMetadata struct {
 
 	OutgoingID     string `json:"outgoing_id"`
 	LegacyStableID string `json:"stable_id,omitempty"`
+
+	// SIMOverride is the self participant ID of the SIM chosen with the sim command, and
+	// SIMOverrideNumber that SIM's number, to find it again if it comes back with another ID.
+	SIMOverride       string `json:"sim_override,omitempty"`
+	SIMOverrideNumber string `json:"sim_override_number,omitempty"`
+	// SIMID and SIMLabel are the SIM the room was last shown to send from.
+	SIMID    string `json:"sim_id,omitempty"`
+	SIMLabel string `json:"sim_label,omitempty"`
+	// SIMNoticeKey is the last SIM fallback the room was told about (see simSelection.NoticeKey).
+	SIMNoticeKey string `json:"sim_notice_key,omitempty"`
 }
 
 type GhostMetadata struct {

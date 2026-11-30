@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 )
@@ -200,6 +199,8 @@ func (gc *GMClient) armReactivate(log zerolog.Logger, gen uint64, delay time.Dur
 		log.Warn().
 			Int("attempts", attempt).
 			Msg("Bridge session was taken over too often in a row, not reactivating automatically until set-active is used")
+		// FillBridgeState reports bad credentials once given up; tell Matrix and the phone now.
+		gc.sendConnectedIfChanged()
 	case reactivateStopped:
 		log.Debug().Msg("Client was disconnected, not reactivating")
 	case reactivateScheduled:
@@ -284,10 +285,4 @@ func fnSetActive(ce *commands.Event) {
 		return
 	}
 	ce.Reply("Asked Google Messages to make the bridge the active session again")
-}
-
-func (gc *GMConnector) registerCommands(br *bridgev2.Bridge) {
-	if proc, ok := br.Commands.(*commands.Processor); ok {
-		proc.AddHandlers(cmdSetActive)
-	}
 }

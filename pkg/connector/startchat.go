@@ -71,6 +71,18 @@ func (gc *GMConnector) ValidateUserID(id networkid.UserID) bool {
 func (gc *GMClient) ResolveIdentifier(ctx context.Context, identifier string, createChat bool) (*bridgev2.ResolveIdentifierResponse, error) {
 	log := zerolog.Ctx(ctx)
 
+	identifier, simChoice := extractSIMFromIdentifier(identifier)
+	var chosenSIM *simEntry
+	if simChoice != "" {
+		var err error
+		chosenSIM, err = parseSIMChoice(gc.simList(), simChoice)
+		if err != nil {
+			return nil, bridgev2.WrapRespErrManual(err, mautrix.MInvalidParam.ErrCode, http.StatusBadRequest)
+		} else if !chosenSIM.Active {
+			return nil, bridgev2.WrapRespErrManual(fmt.Errorf("SIM %s is not active", chosenSIM.Describe()), mautrix.MInvalidParam.ErrCode, http.StatusBadRequest)
+		}
+	}
+
 	var phone string
 	netID := networkid.UserID(identifier)
 	if gc.Main.ValidateUserID(netID) {
@@ -128,6 +140,13 @@ func (gc *GMClient) ResolveIdentifier(ctx context.Context, identifier string, cr
 		return nil, fmt.Errorf("%w: no conversation ID in response (status: %s)", ErrNoConversationInResponse, resp.GetStatus())
 	}
 	portalKey := gc.portalKeyForConv(resp.Conversation)
+	if chosenSIM != nil {
+		// GetOrCreateConversation can't choose a SIM, so the room sends from the chosen one instead.
+		err = gc.setPortalSIMOverride(ctx, portalKey, chosenSIM)
+		if err != nil {
+			return nil, err
+		}
+	}
 	portalInfo, err := gc.wrapChatInfo(ctx, resp.Conversation)
 	if err != nil {
 		return nil, fmt.Errorf("failed to wrap chat info: %w", err)
