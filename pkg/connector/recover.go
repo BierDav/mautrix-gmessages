@@ -100,6 +100,10 @@ func (gc *GMClient) recoverMissedMessages(ctx context.Context, portal *bridgev2.
 		latestTS = latest.Timestamp
 	}
 	isBridged := func(msgID string) bool {
+		if gc.wereMessagesQueued(convID, msgID) {
+			// Google Messages pushed it after all: it's on its way to the room
+			return true
+		}
 		existing, err := gc.Main.br.DB.Message.GetAllPartsByID(ctx, portal.Receiver, gc.MakeMessageID(msgID))
 		if err != nil {
 			log.Err(err).Str("message_id", msgID).Msg("Failed to check if message is bridged")
@@ -130,6 +134,29 @@ func (gc *GMClient) recoverMissedMessages(ctx context.Context, portal *bridgev2.
 			recoveredLate:  m.late,
 		})
 	}
+}
+
+// keepDelayedNote decides, right before a recovered message is sent, whether it still gets the
+// note with its original time: not if its live event was pushed meanwhile (the message just came
+// late, and is bridged once either way), and only if a newer message is bridged.
+func keepDelayedNote(pushedLive bool, msgTS, latestBridged time.Time) bool {
+	return !pushedLive && !latestBridged.IsZero() && msgTS.Before(latestBridged)
+}
+
+// recoveredMessageDelayed re-checks keepDelayedNote for a recovered message against the database.
+func (gc *GMClient) recoveredMessageDelayed(ctx context.Context, portal *bridgev2.Portal, msg *gmproto.Message) bool {
+	if gc.wereMessagesQueued(msg.GetConversationID(), msg.GetMessageID()) {
+		return false
+	}
+	latest, err := gc.Main.br.DB.Message.GetLastPartAtOrBeforeTime(ctx, portal.PortalKey, time.Now().Add(time.Minute))
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get newest bridged message to check if recovered message is late")
+		// As the recovery found it
+		return true
+	} else if latest == nil {
+		return false
+	}
+	return keepDelayedNote(false, time.UnixMicro(msg.GetTimestamp()), latest.Timestamp)
 }
 
 // annotateDelayed adds a note with the original time to a message bridged after newer ones.

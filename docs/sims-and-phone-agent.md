@@ -138,8 +138,16 @@ Optional (`phone_agent.enabled`); inert when disabled. The contract is
   minutes that isn't bridged yet (by message ID), even if it's older than the
   newest bridged message. Matrix rooms can't take messages in the middle of
   their history, so such a message is sent as a new one with a note
-  "(delayed, originally sent at …)" and `fi.mau.gmessages.delayed`. A
-  conversation without a room is resynced with backfill instead. The phone's
+  "(delayed, originally sent at …)" and `fi.mau.gmessages.delayed`. Messages
+  Google Messages pushed live meanwhile are left to the live event, and the
+  note is checked again right before sending: a message whose live event
+  arrived after the recovery queued it, or with no newer bridged message by
+  then, goes out without it. A conversation without a room is resynced with
+  backfill instead. A message sent from Matrix whose echo from Google Messages
+  hadn't arrived before the bridge restarted is bridged a second time by the
+  recovery (or by backfill), as upstream does: the bridge doesn't know the
+  message ID it got on the phone, as the pending send that matches the echo to
+  the Matrix event is only kept in memory. The phone's
   `sms` stream is not complete (Android hides restricted rows such as one-time
   codes from Prism), so only an unmatched `sms` triggers this, never a missing
   one. A matched incoming SMS that arrived on another SIM than the room sends
