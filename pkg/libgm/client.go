@@ -91,6 +91,14 @@ func (ad *AuthData) ClearPairing() {
 	ad.PairingID = uuid.Nil
 }
 
+// HasPairing reports whether the auth data holds a complete pairing (a tachyon token, a pairing ID and the
+// paired phone), which a login with new cookies can reuse.
+func (ad *AuthData) HasPairing() bool {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.TachyonAuthToken != nil && ad.PairingID != uuid.Nil && ad.Mobile != nil
+}
+
 // tachyonToken returns the current tachyon auth token.
 func (ad *AuthData) tachyonToken() []byte {
 	ad.lock.RLock()
