@@ -92,7 +92,9 @@ const (
 // authFailureTracker counts consecutive authentication failures and decides when to give up. It belongs to one
 // session: resetSession (on connect and disconnect) forgets everything and starts a new epoch, so that a check
 // that started before can't count toward the new session. The give-up counters and windows are about one
-// version of the cookies: cookiesSeen starts them over when the cookies change.
+// version of the cookies: cookiesSeen starts them over when the cookies change. A session-wide deadline
+// (sessionFailures and friends) bounds the retries across cookie changes, so a session whose cookies change on
+// every check while Google keeps rejecting it still gives up.
 type authFailureTracker struct {
 	lock                 sync.Mutex
 	failures             int
@@ -105,16 +107,29 @@ type authFailureTracker struct {
 	attempts int
 	// cookieVersion is the AuthData cookie version that the give-up counters are about.
 	cookieVersion uint64
+	// The session-wide counters survive cookie changes and start over only when a request is accepted (reset)
+	// or the session is replaced (resetSession). sessionRejections only counts checks whose recovery itself
+	// Google rejected (the token refresh or the config probe got a 401/403), and sessionFailures every counted
+	// failure, for the same two give-up rules as the per-version counters.
+	sessionFailures     int
+	sessionRejections   int
+	sessionFirstFailure time.Time
 	// verifyAccount is set when the session was connected with a config that had no account email. The long
 	// polling loop then confirms the session with the bounded auth recovery before it polls.
 	verifyAccount bool
 	epoch         uint64
 }
 
-// record registers a failure of the given kind at now for the session epoch. It returns whether to give up
-// and, if not, how long to wait before retrying. stale is set (and nothing recorded) if the session was reset
-// since epoch.
+// record is recordCheck for a check whose rejections, if any, were rejections of the recovery itself.
 func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailureKind) (giveUp bool, backoff time.Duration, stale bool) {
+	return t.recordCheck(epoch, now, kind, kind == authFailureRefreshRejected || kind == authFailureCookieRejected)
+}
+
+// recordCheck registers a failure of the given kind at now for the session epoch. recoveryRejected is whether
+// Google rejected the recovery itself (authRefreshResult.conclusive). It returns whether to give up and, if
+// not, how long to wait before retrying. stale is set (and nothing recorded) if the session was reset since
+// epoch.
+func (t *authFailureTracker) recordCheck(epoch uint64, now time.Time, kind authFailureKind, recoveryRejected bool) (giveUp bool, backoff time.Duration, stale bool) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 	if epoch != t.epoch {
@@ -129,9 +144,15 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 		if kind == authFailureRefreshRejected || kind == authFailureCookieRejected {
 			t.rejections++
 		}
-		elapsed := now.Sub(t.firstFailure)
-		giveUp = (t.rejections >= authGiveUpRejections && elapsed >= authGiveUpRejectedWindow) ||
-			(t.failures >= authGiveUpRejections && elapsed >= authGiveUpWindow)
+		if t.sessionFailures == 0 {
+			t.sessionFirstFailure = now
+		}
+		t.sessionFailures++
+		if recoveryRejected && (kind == authFailureRefreshRejected || kind == authFailureCookieRejected) {
+			t.sessionRejections++
+		}
+		giveUp = exceedsGiveUpWindows(t.failures, t.rejections, now.Sub(t.firstFailure)) ||
+			exceedsGiveUpWindows(t.sessionFailures, t.sessionRejections, now.Sub(t.sessionFirstFailure))
 	}
 	backoff = authRetryBackoff[min(t.attempts, len(authRetryBackoff))-1]
 	if kind == authFailureRejected {
@@ -151,6 +172,11 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 	return
 }
 
+func exceedsGiveUpWindows(failures, rejections int, elapsed time.Duration) bool {
+	return (rejections >= authGiveUpRejections && elapsed >= authGiveUpRejectedWindow) ||
+		(failures >= authGiveUpRejections && elapsed >= authGiveUpWindow)
+}
+
 // reset forgets all failures after the credentials were accepted. It returns whether there were any.
 func (t *authFailureTracker) reset() bool {
 	t.lock.Lock()
@@ -161,6 +187,7 @@ func (t *authFailureTracker) reset() bool {
 	t.attempts = 0
 	t.firstFailure = time.Time{}
 	t.firstCookieRejection = time.Time{}
+	t.resetSessionDeadlineLocked()
 	return hadFailures
 }
 
@@ -175,13 +202,21 @@ func (t *authFailureTracker) resetSession(verifyAccount bool) {
 	t.attempts = 0
 	t.firstFailure = time.Time{}
 	t.firstCookieRejection = time.Time{}
+	t.resetSessionDeadlineLocked()
 	t.verifyAccount = verifyAccount
 	t.epoch++
 }
 
-// cookiesSeen starts the give-up counters and windows (including the cookie rejection confirmation) over if
-// the cookies changed since they started: failures only add up when they were about the same cookies, so
-// rejections of cookies that were replaced since can't make the client give up on the new ones.
+func (t *authFailureTracker) resetSessionDeadlineLocked() {
+	t.sessionFailures = 0
+	t.sessionRejections = 0
+	t.sessionFirstFailure = time.Time{}
+}
+
+// cookiesSeen starts the per-version give-up counters and windows (including the cookie rejection
+// confirmation) over if the cookies changed since they started: those failures only add up when they were
+// about the same cookies. The session-wide deadline stays, so cookies that change on every check can't keep
+// the client retrying forever.
 func (t *authFailureTracker) cookiesSeen(epoch, version uint64) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
@@ -475,6 +510,7 @@ func classifyAuthCheck(res authRefreshResult, accountCheck, invalidSessionCookie
 func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, loggedIn, background, accountCheck bool, cause error) bool {
 	log := zerolog.Ctx(ctx)
 	epoch := c.authFailures.currentEpoch()
+	checked := c.AuthData.CookiesVersion()
 	res := c.refreshAfterAuthRejection(ctx)
 	if c.listenID.Load() != listenID {
 		log.Debug().Msg("Long polling was stopped while refreshing credentials")
@@ -497,13 +533,15 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 	cookies := c.AuthData.CookiesVersion()
 	sent, tagged := sentCookiesVersion(cause)
 	kind := classifyAuthCheck(res, accountCheck, tagged && sent == cookies && c.isCookieRejection(cause))
-	if tagged && sent != cookies && kind == authFailureRejected {
-		// The request carried cookies that were replaced since (e.g. a long poll that was rejected late),
-		// and the recovery worked on the current ones: the rejection says nothing about them.
+	if tagged && sent != checked && kind == authFailureRejected {
+		// The request carried cookies that were replaced before this check (e.g. a long poll that was
+		// rejected late), and the recovery worked on the current ones: the rejection says nothing about them.
+		// A rotation by this check's own recovery doesn't make the rejection late: otherwise a session whose
+		// recovery rotates the cookies every time would never count a rejection.
 		kind = authFailureUnconfirmed
 	}
 	c.authFailures.cookiesSeen(epoch, cookies)
-	giveUp, backoff, stale := c.authFailures.record(epoch, time.Now(), kind)
+	giveUp, backoff, stale := c.authFailures.recordCheck(epoch, time.Now(), kind, res.conclusive && !res.cached)
 	if stale {
 		log.Debug().Msg("Session was reset while refreshing credentials")
 		return false
@@ -511,6 +549,7 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 	failures, rejections, firstFailure := c.authFailures.snapshot()
 	if giveUp && c.AuthData.CookiesVersion() != cookies {
 		// The cookies changed while this check ran: the verdict was about the old ones, so retry with the new.
+		// The session-wide deadline has passed all the same, so the next check with stable cookies gives up.
 		log.Info().Msg("Cookies changed during the credential check, not giving up yet")
 		giveUp = false
 	}

@@ -3,9 +3,13 @@ package libgm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/util/exhttp"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -203,18 +207,20 @@ func TestReconnectAfterDisconnectDoesNotPoll(t *testing.T) {
 	waitPoll(false, "after reconnecting a disconnected client")
 }
 
-// Third review, finding 4: the give-up counters are about one version of the cookies. A rotation starts them
-// over (the backoff keeps growing), so failures of the replaced cookies can't spend the new ones' budget.
+// Third review, finding 4: the per-version give-up counters are about one version of the cookies. A rotation
+// starts them over (the backoff keeps growing), so failures of the replaced cookies can't spend the new ones'
+// budget. (The session-wide deadline still applies, see TestSessionDeadlineSurvivesCookieChanges; these
+// rejections weren't rejections of the recovery itself, so it hasn't passed here.)
 func TestAuthFailureTrackerStartsOverWhenCookiesChange(t *testing.T) {
 	withAuthTimings(t, []time.Duration{time.Second, 2 * time.Second, 3 * time.Second}, 3, 10*time.Minute, 30*time.Minute)
 	var tr authFailureTracker
 	start := time.Now()
 	tr.cookiesSeen(0, 1)
 	for i := 0; i < 3; i++ {
-		tr.record(0, start.Add(time.Duration(i)*time.Minute), authFailureRefreshRejected)
+		tr.recordCheck(0, start.Add(time.Duration(i)*time.Minute), authFailureRefreshRejected, false)
 	}
 	tr.cookiesSeen(0, 2)
-	now := start.Add(authGiveUpWindow)
+	now := start.Add(authGiveUpRejectedWindow)
 	giveUp, backoff, _ := tr.record(0, now, authFailureRejected)
 	if giveUp {
 		t.Fatal("gave up on new cookies over the failures of the replaced ones")
@@ -259,5 +265,200 @@ func TestLateRejectionOfReplacedCookiesDoesNotGiveUp(t *testing.T) {
 	}
 	if n := rec.countOf(isEvent[*events.ListenFatalError]); n != 0 {
 		t.Fatalf("got %d ListenFatalError events, want none", n)
+	}
+}
+
+// Fourth review, finding 2: the session-wide deadline survives cookie changes. Rejections of the recovery
+// itself over the rejected window, or failures over the hard window, give up even if every check saw other
+// cookies, and only an accepted request or a new session starts it over.
+func TestSessionDeadlineSurvivesCookieChanges(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Second}, 3, 10*time.Minute, 30*time.Minute)
+	start := time.Now()
+	t.Run("recovery rejected", func(t *testing.T) {
+		var tr authFailureTracker
+		for i := 0; i < 3; i++ {
+			tr.cookiesSeen(0, uint64(i+1))
+			if giveUp, _, _ := tr.recordCheck(0, start.Add(time.Duration(i)*time.Minute), authFailureRefreshRejected, true); giveUp {
+				t.Fatalf("gave up after %d rejections within the window", i+1)
+			}
+		}
+		tr.cookiesSeen(0, 4)
+		if giveUp, _, _ := tr.recordCheck(0, start.Add(authGiveUpRejectedWindow), authFailureRefreshRejected, true); !giveUp {
+			t.Fatal("cookie changes kept the client from giving up on rejected recoveries")
+		}
+	})
+	t.Run("recovery worked but requests rejected", func(t *testing.T) {
+		var tr authFailureTracker
+		for i := 0; i < 3; i++ {
+			tr.cookiesSeen(0, uint64(i+1))
+			tr.recordCheck(0, start.Add(time.Duration(i)*time.Minute), authFailureRejected, false)
+		}
+		tr.cookiesSeen(0, 4)
+		if giveUp, _, _ := tr.recordCheck(0, start.Add(authGiveUpRejectedWindow), authFailureRejected, false); giveUp {
+			t.Fatal("gave up after the rejected window although the recovery was never rejected")
+		}
+		tr.cookiesSeen(0, 5)
+		if giveUp, _, _ := tr.recordCheck(0, start.Add(authGiveUpWindow), authFailureRejected, false); !giveUp {
+			t.Fatal("cookie changes kept the client from giving up after the hard window")
+		}
+	})
+	t.Run("non-conclusive rejections only count toward the hard window", func(t *testing.T) {
+		var tr authFailureTracker
+		for i := 0; i < 4; i++ {
+			tr.cookiesSeen(0, uint64(i+1))
+			if giveUp, _, _ := tr.recordCheck(0, start.Add(time.Duration(i)*authGiveUpRejectedWindow/3), authFailureRefreshRejected, false); giveUp {
+				t.Fatalf("check %d gave up on rejections that weren't rejections of the recovery", i+1)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		reset func(tr *authFailureTracker) uint64
+	}{
+		{"accepted request", func(tr *authFailureTracker) uint64 { tr.reset(); return 0 }},
+		{"new session", func(tr *authFailureTracker) uint64 { tr.resetSession(false); return 1 }},
+	} {
+		t.Run("starts over after "+tc.name, func(t *testing.T) {
+			var tr authFailureTracker
+			for i := 0; i < 3; i++ {
+				tr.cookiesSeen(0, uint64(i+1))
+				tr.recordCheck(0, start.Add(time.Duration(i)*time.Minute), authFailureRefreshRejected, true)
+			}
+			epoch := tc.reset(&tr)
+			tr.cookiesSeen(epoch, 4)
+			if giveUp, _, _ := tr.recordCheck(epoch, start.Add(authGiveUpWindow), authFailureRefreshRejected, true); giveUp {
+				t.Fatal("the session deadline survived " + tc.name)
+			}
+		})
+	}
+}
+
+// Fourth review, finding 2: a recovery whose rotation changes the cookies every time, while Google rejects
+// every poll and every token refresh, still gives up after the rejected window, naming the current cookies.
+func TestRotatingCookiesDoNotKeepRejectedSessionAlive(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, 50*time.Millisecond, time.Hour)
+	fake := newFakeGoogle(t)
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		return respondUnauthorized(req)
+	})
+	fake.handle(util.RotateCookiesURL, rotatingCookie)
+	fake.handle(util.RegisterRefreshURL, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusUnauthorized, "text/plain", nil)
+	})
+	cli, rec := newTestGoogleClient(t, fake)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
+	if ctx.Err() != nil {
+		t.Fatalf("never gave up: %d refreshes rejected", fake.count(util.RegisterRefreshURL))
+	} else if time.Since(start) < authGiveUpRejectedWindow {
+		t.Fatal("gave up before the rejected window")
+	}
+	if fake.count(util.RotateCookiesURL) < 3 {
+		t.Fatalf("rotated %d times, want every recovery to rotate", fake.count(util.RotateCookiesURL))
+	}
+	fatal := assertExhausted(t, rec)
+	var rejected *CookiesRejectedError
+	if !errors.As(fatal.Error, &rejected) || rejected.Version != cli.AuthData.CookiesVersion() {
+		t.Fatalf("fatal error %v doesn't name the current cookies (version %d)", fatal.Error, cli.AuthData.CookiesVersion())
+	}
+}
+
+// Fourth review, finding 2: a recovery that works and rotates the cookies every time, while every poll is
+// still rejected, gives up after the hard window.
+func TestRotatingCookiesHitTheHardWindow(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, 50*time.Millisecond)
+	fake := newFakeGoogle(t)
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		return respondUnauthorized(req)
+	})
+	fake.handle(util.RotateCookiesURL, rotatingCookie)
+	fake.handle(util.RegisterRefreshURL, refreshOK(t, "new-token"))
+	fake.handle(util.ConfigURL, configWithEmail(t, "user@example.com"))
+	cli, rec := newTestGoogleClient(t, fake)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
+	if ctx.Err() != nil {
+		t.Fatalf("never gave up after %d polls", fake.count(util.ReceiveMessagesURLGoogle))
+	}
+	assertExhausted(t, rec)
+}
+
+// Fourth review, finding 2: Google updates SIDCC and friends on nearly every response. That doesn't change
+// the cookie version, so it neither starts the give-up counters over nor keeps a SESSION_COOKIE_INVALID
+// rejection from being confirmed.
+func TestSIDCCChurnDoesNotDefeatCookieConfirmation(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, time.Hour)
+	withCookieConfirmation(t, 20*time.Millisecond)
+	fake := newFakeGoogle(t)
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		resp := respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidSessionCookieBody)
+		for _, name := range []string{"SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC"} {
+			resp.Header.Add("Set-Cookie", fmt.Sprintf("%s=%s-%d; Domain=.google.com; Path=/; Secure", name, name, n))
+		}
+		return resp
+	})
+	fake.handle(util.RegisterRefreshURL, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusForbidden, "text/plain", nil)
+	})
+	cli, rec := newTestGoogleClient(t, fake)
+	version := cli.AuthData.CookiesVersion()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
+	if ctx.Err() != nil {
+		t.Fatalf("the cookie rejection was never confirmed after %d polls", fake.count(util.ReceiveMessagesURLGoogle))
+	}
+	if got := fake.count(util.ReceiveMessagesURLGoogle); got != 2 {
+		t.Errorf("polled %d times, want the fast confirmation after 2", got)
+	}
+	fatal := assertExhausted(t, rec)
+	var rejected *CookiesRejectedError
+	if !errors.As(fatal.Error, &rejected) || rejected.Version != version {
+		t.Fatalf("fatal error %v doesn't name cookie version %d", fatal.Error, version)
+	}
+	cli.AuthData.lock.RLock()
+	sidcc := cli.AuthData.Cookies["SIDCC"]
+	cli.AuthData.lock.RUnlock()
+	if sidcc == "" {
+		t.Error("the SIDCC update wasn't stored")
+	}
+}
+
+// Fourth review, finding 2: a QR pairing has no cookies, so its cookie version never changes, and the
+// session-wide deadline gives up like the per-version one, without naming cookies.
+func TestQRSessionGivesUpOnRejectedRefreshes(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, 50*time.Millisecond, time.Hour)
+	fake := newFakeGoogle(t)
+	fake.handle(util.ReceiveMessagesURL, func(req *http.Request, n int) *http.Response {
+		return respondUnauthorized(req)
+	})
+	fake.handle(util.RegisterRefreshURL, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusUnauthorized, "text/plain", nil)
+	})
+	ad := NewAuthData()
+	ad.Browser = &gmproto.Device{SourceID: "qr-browser"}
+	ad.TachyonAuthToken = []byte("qr-token")
+	ad.TachyonExpiry = time.Now().Add(24 * time.Hour)
+	cli := NewClient(ad, nil, zerolog.New(zerolog.NewTestWriter(t)), exhttp.ClientSettings{})
+	cli.http = &http.Client{Transport: fake}
+	cli.lphttp = &http.Client{Transport: fake}
+	rec := newEventRecorder()
+	cli.SetEventHandler(rec.handle)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
+	if ctx.Err() != nil {
+		t.Fatal("never gave up")
+	}
+	if fake.count(util.RotateCookiesURL) != 0 {
+		t.Error("a QR session rotated cookies")
+	}
+	fatal := assertExhausted(t, rec)
+	var rejected *CookiesRejectedError
+	if errors.As(fatal.Error, &rejected) {
+		t.Errorf("a QR session's fatal error %v names cookies", fatal.Error)
 	}
 }
