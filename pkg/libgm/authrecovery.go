@@ -123,7 +123,9 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 		}
 		remaining := cookieRejectionConfirmation - now.Sub(t.firstCookieRejection)
 		giveUp = giveUp || remaining <= 0
-		backoff = max(backoff, remaining)
+		if remaining > 0 {
+			backoff = remaining
+		}
 	}
 	return
 }
