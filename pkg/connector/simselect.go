@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/mautrix-gmessages/pkg/phoneagent"
@@ -80,6 +81,8 @@ func simCardNumber(card *gmproto.SIMCard) string {
 // The list is sorted by Google's SIM number, then participant ID.
 func buildSIMList(cards []*gmproto.SIMCard, agentSIMs *phoneagent.SIMsEvent) []*simEntry {
 	list := make([]*simEntry, 0, len(cards))
+	var googleActive int
+	var anyPayload bool
 	for _, card := range cards {
 		if card.GetSIMParticipant().GetID() == "" {
 			continue
@@ -91,11 +94,22 @@ func buildSIMList(cards []*gmproto.SIMCard, agentSIMs *phoneagent.SIMsEvent) []*
 			Number:        simCardNumber(card),
 			Formatted:     data.GetFormattedPhoneNumber(),
 			Carrier:       data.GetCarrierName(),
-			// Google Messages reports SIMs it can't use with -1 here, and a SIM without payload
-			// can't be chosen when sending
-			Active: data.GetInt1() != -1 && data.GetSIMPayload() != nil,
+			// Google Messages reports SIMs it can't use with -1 here
+			Active: data.GetInt1() != -1,
 		}
+		if entry.Active {
+			googleActive++
+		}
+		anyPayload = anyPayload || data.GetSIMPayload() != nil
 		list = append(list, entry)
+	}
+	if googleActive != 1 || anyPayload {
+		// A SIM without payload can't be chosen when sending. Only when the phone has a single
+		// usable SIM and Google gives no payload for any (e.g. single-SIM phones) the bridge
+		// sends without one, like upstream does.
+		for _, entry := range list {
+			entry.Active = entry.Active && entry.Card.GetSIMData().GetSIMPayload() != nil
+		}
 	}
 	slices.SortFunc(list, func(a, b *simEntry) int {
 		return cmp.Or(
@@ -127,11 +141,38 @@ func agentSIMHasCarrier(sim *phoneagent.SIM, carrier string) bool {
 	return strings.EqualFold(sim.Carrier, carrier) || strings.EqualFold(sim.Name, carrier)
 }
 
+// carrierPrefixMatch says whether one carrier name starts with the other as a whole word, ignoring
+// case, like "spusu" and "spusu mobile".
+func carrierPrefixMatch(a, b string) bool {
+	a, b = strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+	if a == "" || b == "" {
+		return false
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if !strings.HasPrefix(b, a) {
+		return false
+	}
+	if len(b) == len(a) {
+		return true
+	}
+	next := rune(b[len(a)])
+	return !unicode.IsLetter(next) && !unicode.IsDigit(next)
+}
+
+// agentSIMHasCarrierPrefix is agentSIMHasCarrier tolerating a suffix on either side.
+func agentSIMHasCarrierPrefix(sim *phoneagent.SIM, carrier string) bool {
+	return carrierPrefixMatch(sim.Carrier, carrier) || carrierPrefixMatch(sim.Name, carrier)
+}
+
 // matchAgentSIMs pairs Google's SIMs with the agent's subscriptions, each subscription with at most
 // one SIM: by number first, then by carrier (or display name) where that's unambiguous. When
 // several of Google's SIMs share a carrier, carrier names can't tell them apart: they stay
 // unmatched (Google's own active state counts), and if the agent reports fewer of that carrier's
-// subscriptions active than Google lists SIMs as active, those SIMs are marked Uncertain.
+// subscriptions active than Google lists SIMs as active, those SIMs are marked Uncertain. Carrier
+// names that only agree up to a suffix ("spusu" and "spusu mobile") match only if no subscription
+// has the exact name and exactly one has the prefix.
 func matchAgentSIMs(list []*simEntry, agentSIMs []phoneagent.SIM) {
 	used := make([]bool, len(agentSIMs))
 	for _, entry := range list {
@@ -158,36 +199,18 @@ func matchAgentSIMs(list []*simEntry, agentSIMs []phoneagent.SIM) {
 		}
 		groups[key] = append(groups[key], entry)
 	}
-	for _, carrier := range carriers {
-		entries := groups[carrier]
-		var candidates, activeCandidates []int
+	candidatesFor := func(carrier string, matches func(*phoneagent.SIM, string) bool) (candidates, activeCandidates []int) {
 		for i := range agentSIMs {
-			if !used[i] && agentSIMHasCarrier(&agentSIMs[i], carrier) {
+			if !used[i] && matches(&agentSIMs[i], carrier) {
 				candidates = append(candidates, i)
 				if agentSIMs[i].Active {
 					activeCandidates = append(activeCandidates, i)
 				}
 			}
 		}
-		var match int
-		switch {
-		case len(candidates) == 0:
-			continue
-		case len(entries) > 1:
-			match = -1
-		case len(candidates) == 1:
-			match = candidates[0]
-		case len(activeCandidates) == 1 && entries[0].Active:
-			// Google lists one active SIM of this carrier, and the agent one active profile
-			match = activeCandidates[0]
-		default:
-			match = -1
-		}
-		if match >= 0 {
-			entries[0].Agent = &agentSIMs[match]
-			used[match] = true
-			continue
-		}
+		return
+	}
+	markUncertain := func(entries []*simEntry, activeCandidates []int) {
 		var googleActive []*simEntry
 		for _, entry := range entries {
 			if entry.Active {
@@ -200,6 +223,53 @@ func matchAgentSIMs(list []*simEntry, agentSIMs []phoneagent.SIM) {
 			}
 		}
 	}
+	// Exact carrier names first, for all carriers, so a rough match can't take a subscription
+	// another SIM has the exact name of
+	var roughCarriers []string
+	for _, carrier := range carriers {
+		entries := groups[carrier]
+		candidates, activeCandidates := candidatesFor(carrier, agentSIMHasCarrier)
+		match := -1
+		switch {
+		case len(candidates) == 0:
+			roughCarriers = append(roughCarriers, carrier)
+			continue
+		case len(entries) > 1:
+		case len(candidates) == 1:
+			match = candidates[0]
+		case len(activeCandidates) == 1 && entries[0].Active:
+			// Google lists one active SIM of this carrier, and the agent one active profile
+			match = activeCandidates[0]
+		}
+		if match >= 0 {
+			entries[0].Agent = &agentSIMs[match]
+			used[match] = true
+		} else {
+			markUncertain(entries, activeCandidates)
+		}
+	}
+	// Then names that agree up to a suffix, only where that's unambiguous both ways: one SIM of
+	// the carrier, one subscription, and no other unmatched carrier that subscription would fit
+	for _, carrier := range roughCarriers {
+		entries := groups[carrier]
+		candidates, activeCandidates := candidatesFor(carrier, agentSIMHasCarrierPrefix)
+		if len(candidates) == 0 {
+			continue
+		}
+		if len(entries) == 1 && len(candidates) == 1 && !slices.ContainsFunc(roughCarriers, func(other string) bool {
+			return other != carrier && agentSIMHasCarrierPrefix(&agentSIMs[candidates[0]], other)
+		}) {
+			entries[0].Agent = &agentSIMs[candidates[0]]
+			used[candidates[0]] = true
+		} else {
+			markUncertain(entries, activeCandidates)
+		}
+	}
+}
+
+// noUsableSIM says whether no SIM in the list can be sent from.
+func noUsableSIM(list []*simEntry) bool {
+	return !slices.ContainsFunc(list, func(entry *simEntry) bool { return entry.Active })
 }
 
 func findSIM(list []*simEntry, participantID string) *simEntry {
@@ -228,18 +298,30 @@ func findSIMByNumber(list []*simEntry, number string) *simEntry {
 
 // defaultSMSSIM picks the SIM for rooms whose own SIM is unusable: the phone's default SMS
 // subscription as reported by the agent, else the first active SIM. It never picks an Uncertain
-// SIM, and if the agent's default SMS subscription can't be matched to one of Google's SIMs, it
-// doesn't guess another one. It returns nil (and whether that's because of ambiguity) if there's
-// no SIM it can pick.
+// SIM. If the agent's default SMS subscription can't be matched to one of Google's SIMs, it is
+// the only active Google SIM left unmatched, provided that SIM isn't Uncertain and the default is
+// the only active subscription left unmatched; otherwise it doesn't guess. It returns nil (and
+// whether that's because of ambiguity) if there's no SIM it can pick.
 func defaultSMSSIM(list []*simEntry, agentSIMs *phoneagent.SIMsEvent) (sim *simEntry, ambiguous bool) {
 	if def := agentSIMs.DefaultSMSSIM(); def != nil && def.Active {
 		idx := slices.IndexFunc(list, func(entry *simEntry) bool { return entry.Agent != nil && entry.Agent.Sub == def.Sub })
 		if idx >= 0 && list[idx].Active && !list[idx].Uncertain {
 			return list[idx], false
-		} else if idx < 0 && slices.ContainsFunc(list, func(entry *simEntry) bool { return entry.Active && entry.Agent == nil }) {
-			// The phone's default SMS SIM is active, and one of Google's SIMs that couldn't be
-			// matched may be it: don't send from another one instead
-			return nil, true
+		} else if idx < 0 {
+			var unmatched []*simEntry
+			for _, entry := range list {
+				if entry.Active && entry.Agent == nil {
+					unmatched = append(unmatched, entry)
+				}
+			}
+			if len(unmatched) == 1 && !unmatched[0].Uncertain && unmatchedActiveSubs(list, agentSIMs) == 1 {
+				// One SIM on each side that couldn't be matched: they're the same one
+				return unmatched[0], false
+			} else if len(unmatched) > 0 {
+				// The phone's default SMS SIM is active, and one of Google's SIMs that couldn't
+				// be matched may be it: don't send from another one instead
+				return nil, true
+			}
 		}
 	}
 	for _, entry := range list {
@@ -248,6 +330,17 @@ func defaultSMSSIM(list []*simEntry, agentSIMs *phoneagent.SIMsEvent) (sim *simE
 		}
 	}
 	return nil, slices.ContainsFunc(list, func(entry *simEntry) bool { return entry.Active && entry.Uncertain })
+}
+
+// unmatchedActiveSubs counts the agent's active subscriptions that no SIM in the list matched.
+func unmatchedActiveSubs(list []*simEntry, agentSIMs *phoneagent.SIMsEvent) int {
+	var count int
+	for _, sim := range agentSIMs.SIMs {
+		if sim.Active && !slices.ContainsFunc(list, func(entry *simEntry) bool { return entry.Agent != nil && entry.Agent.Sub == sim.Sub }) {
+			count++
+		}
+	}
+	return count
 }
 
 type simSource string

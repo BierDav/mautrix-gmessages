@@ -19,19 +19,28 @@ phone agent when it runs.
   and posts an `m.notice` saying which SIM it used and why. It says so again
   when the room's own SIM is back. A notice counts as given only once it was
   sent, so a room without a Matrix room yet, or a failed send, gets it later.
+- **SIMs without payload:** a SIM Google lists without a SIM payload can't
+  be chosen, except when Google lists exactly one usable SIM and no payload
+  for any (single-SIM phones): then the bridge sends from it without a
+  payload, as upstream does.
 - **No usable SIM:** when no SIM can be used (none is active, or the phone
   agent's report can't be matched to Google's SIMs, see below), messages and
   reactions fail with a message status saying why, instead of going out
   without a SIM payload.
 - **Matching the phone agent's SIMs:** each subscription matches at most one
   of Google's SIMs, by number, else by carrier or display name where that's
-  unambiguous. Google's SIMs that share a carrier and have no number can't be
+  unambiguous: the exact name (ignoring case) first, then a name that agrees
+  up to a suffix ("spusu" and "spusu mobile") if it's the only candidate on
+  both sides. Google's SIMs that share a carrier and have no number can't be
   told apart: they keep Google's own active state, and if the phone reports
   fewer of that carrier's profiles active than Google lists, they're
   *uncertain*. A room still sends from its own uncertain SIM (with a notice
   saying the bridge can't verify it), but the fallback never picks an
-  uncertain SIM, and doesn't guess when the phone's default SMS SIM can't be
-  matched: sending fails until a SIM is chosen with `sim`.
+  uncertain SIM. When the phone's default SMS SIM can't be matched, the
+  fallback is the one active Google SIM left unmatched, if exactly one is (and
+  it isn't uncertain) and the default is the only active subscription left
+  unmatched. Otherwise it doesn't guess: sending fails until a SIM is chosen
+  with `sim`.
 - **SIM list changes** (a settings event from Google, or `sims` from the phone
   agent) update every room. Rooms whose conversation SIM is gone are
   refetched from the phone (one per second), so the room follows the SIM the
