@@ -39,10 +39,16 @@ type simEntry struct {
 	Carrier   string
 	// Label is the agent's display name, else the carrier name, else "SIM n".
 	Label string
-	// Active is false if Google Messages marks the SIM unusable or the agent reports the profile disabled.
+	// Active is false if Google Messages marks the SIM unusable (or gives no payload to send with)
+	// or the agent reports the profile disabled.
 	Active bool
-	// Agent is the matching subscription from the phone agent, if any.
+	// Agent is the matching subscription from the phone agent, if any. Each subscription matches at
+	// most one SIM.
 	Agent *phoneagent.SIM
+	// Uncertain is set when the agent's subscriptions can't be matched to Google's SIMs one-to-one
+	// and the agent reports one of the candidates disabled: this SIM may be the disabled one even
+	// though Google Messages lists it as active.
+	Uncertain bool
 }
 
 // Describe returns the label with the number, like "spusu (+43 660 1234567)".
@@ -85,8 +91,9 @@ func buildSIMList(cards []*gmproto.SIMCard, agentSIMs *phoneagent.SIMsEvent) []*
 			Number:        simCardNumber(card),
 			Formatted:     data.GetFormattedPhoneNumber(),
 			Carrier:       data.GetCarrierName(),
-			// Google Messages reports SIMs it can't use with -1 here
-			Active: data.GetInt1() != -1,
+			// Google Messages reports SIMs it can't use with -1 here, and a SIM without payload
+			// can't be chosen when sending
+			Active: data.GetInt1() != -1 && data.GetSIMPayload() != nil,
 		}
 		list = append(list, entry)
 	}
@@ -97,11 +104,11 @@ func buildSIMList(cards []*gmproto.SIMCard, agentSIMs *phoneagent.SIMsEvent) []*
 			strings.Compare(a.ParticipantID, b.ParticipantID),
 		)
 	})
+	if agentSIMs != nil {
+		matchAgentSIMs(list, agentSIMs.SIMs)
+	}
 	for i, entry := range list {
 		entry.Index = i + 1
-		if agentSIMs != nil {
-			entry.Agent = matchAgentSIM(entry, agentSIMs.SIMs)
-		}
 		if entry.Agent != nil {
 			entry.Active = entry.Active && entry.Agent.Active
 			entry.Label = entry.Agent.Label()
@@ -116,35 +123,83 @@ func buildSIMList(cards []*gmproto.SIMCard, agentSIMs *phoneagent.SIMsEvent) []*
 	return list
 }
 
-// matchAgentSIM finds the agent's subscription for a Google SIM: by number, else by carrier or
-// display name if exactly one subscription has it (preferring active ones).
-func matchAgentSIM(entry *simEntry, agentSIMs []phoneagent.SIM) *phoneagent.SIM {
-	if entry.Number != "" {
+func agentSIMHasCarrier(sim *phoneagent.SIM, carrier string) bool {
+	return strings.EqualFold(sim.Carrier, carrier) || strings.EqualFold(sim.Name, carrier)
+}
+
+// matchAgentSIMs pairs Google's SIMs with the agent's subscriptions, each subscription with at most
+// one SIM: by number first, then by carrier (or display name) where that's unambiguous. When
+// several of Google's SIMs share a carrier, carrier names can't tell them apart: they stay
+// unmatched (Google's own active state counts), and if the agent reports fewer of that carrier's
+// subscriptions active than Google lists SIMs as active, those SIMs are marked Uncertain.
+func matchAgentSIMs(list []*simEntry, agentSIMs []phoneagent.SIM) {
+	used := make([]bool, len(agentSIMs))
+	for _, entry := range list {
+		if entry.Number == "" {
+			continue
+		}
 		for i := range agentSIMs {
-			if num, ok := phoneagent.NormalizeE164(agentSIMs[i].GetNumber(), ""); ok && num == entry.Number {
-				return &agentSIMs[i]
+			if num, ok := phoneagent.NormalizeE164(agentSIMs[i].GetNumber(), ""); !used[i] && ok && num == entry.Number {
+				entry.Agent = &agentSIMs[i]
+				used[i] = true
+				break
 			}
 		}
 	}
-	if entry.Carrier == "" {
-		return nil
+	var carriers []string
+	groups := make(map[string][]*simEntry)
+	for _, entry := range list {
+		if entry.Agent != nil || entry.Carrier == "" {
+			continue
+		}
+		key := strings.ToLower(entry.Carrier)
+		if _, ok := groups[key]; !ok {
+			carriers = append(carriers, key)
+		}
+		groups[key] = append(groups[key], entry)
 	}
-	var matches []*phoneagent.SIM
-	for i := range agentSIMs {
-		sim := &agentSIMs[i]
-		if strings.EqualFold(sim.Carrier, entry.Carrier) || strings.EqualFold(sim.Name, entry.Carrier) {
-			matches = append(matches, sim)
+	for _, carrier := range carriers {
+		entries := groups[carrier]
+		var candidates, activeCandidates []int
+		for i := range agentSIMs {
+			if !used[i] && agentSIMHasCarrier(&agentSIMs[i], carrier) {
+				candidates = append(candidates, i)
+				if agentSIMs[i].Active {
+					activeCandidates = append(activeCandidates, i)
+				}
+			}
+		}
+		var match int
+		switch {
+		case len(candidates) == 0:
+			continue
+		case len(entries) > 1:
+			match = -1
+		case len(candidates) == 1:
+			match = candidates[0]
+		case len(activeCandidates) == 1 && entries[0].Active:
+			// Google lists one active SIM of this carrier, and the agent one active profile
+			match = activeCandidates[0]
+		default:
+			match = -1
+		}
+		if match >= 0 {
+			entries[0].Agent = &agentSIMs[match]
+			used[match] = true
+			continue
+		}
+		var googleActive []*simEntry
+		for _, entry := range entries {
+			if entry.Active {
+				googleActive = append(googleActive, entry)
+			}
+		}
+		if len(activeCandidates) < len(googleActive) {
+			for _, entry := range googleActive {
+				entry.Uncertain = true
+			}
 		}
 	}
-	if len(matches) > 1 {
-		matches = slices.DeleteFunc(matches, func(sim *phoneagent.SIM) bool {
-			return !sim.Active
-		})
-	}
-	if len(matches) == 1 {
-		return matches[0]
-	}
-	return nil
 }
 
 func findSIM(list []*simEntry, participantID string) *simEntry {
@@ -172,21 +227,27 @@ func findSIMByNumber(list []*simEntry, number string) *simEntry {
 }
 
 // defaultSMSSIM picks the SIM for rooms whose own SIM is unusable: the phone's default SMS
-// subscription as reported by the agent, else the first active SIM. It returns nil if no SIM is active.
-func defaultSMSSIM(list []*simEntry, agentSIMs *phoneagent.SIMsEvent) *simEntry {
-	if def := agentSIMs.DefaultSMSSIM(); def != nil {
-		for _, entry := range list {
-			if entry.Active && entry.Agent != nil && entry.Agent.Sub == def.Sub {
-				return entry
-			}
+// subscription as reported by the agent, else the first active SIM. It never picks an Uncertain
+// SIM, and if the agent's default SMS subscription can't be matched to one of Google's SIMs, it
+// doesn't guess another one. It returns nil (and whether that's because of ambiguity) if there's
+// no SIM it can pick.
+func defaultSMSSIM(list []*simEntry, agentSIMs *phoneagent.SIMsEvent) (sim *simEntry, ambiguous bool) {
+	if def := agentSIMs.DefaultSMSSIM(); def != nil && def.Active {
+		idx := slices.IndexFunc(list, func(entry *simEntry) bool { return entry.Agent != nil && entry.Agent.Sub == def.Sub })
+		if idx >= 0 && list[idx].Active && !list[idx].Uncertain {
+			return list[idx], false
+		} else if idx < 0 && slices.ContainsFunc(list, func(entry *simEntry) bool { return entry.Active && entry.Agent == nil }) {
+			// The phone's default SMS SIM is active, and one of Google's SIMs that couldn't be
+			// matched may be it: don't send from another one instead
+			return nil, true
 		}
 	}
 	for _, entry := range list {
-		if entry.Active {
-			return entry
+		if entry.Active && !entry.Uncertain {
+			return entry, false
 		}
 	}
-	return nil
+	return nil, slices.ContainsFunc(list, func(entry *simEntry) bool { return entry.Active && entry.Uncertain })
 }
 
 type simSource string
@@ -199,9 +260,15 @@ const (
 
 // simSelection is the SIM a room sends from and why.
 type simSelection struct {
-	// SIM is nil if no SIM is known at all, in which case the bridge sends like upstream does.
+	// SIM is nil if no SIM can be used. If NoSIM isn't set either, no SIM is known at all, in which
+	// case the bridge sends like upstream does.
 	SIM    *simEntry
 	Source simSource
+	// NoSIM is set when SIMs are known but none can be used: sending must fail.
+	NoSIM bool
+	// Ambiguous is set with NoSIM when there may be a usable SIM, but the bridge can't tell which
+	// of Google's SIMs it is.
+	Ambiguous bool
 	// Fallback is set when the SIM the room wants can't be used.
 	Fallback bool
 	// WantedID is the participant ID of the SIM the room wants (override or conversation default).
@@ -225,12 +292,34 @@ func (sel simSelection) Card() *gmproto.SIMCard {
 	return sel.SIM.Card
 }
 
-// NoticeKey identifies the fallback so the room is told only once about it.
+// NoticeKey identifies what the room was told about its SIM (a fallback, or that its SIM is
+// uncertain), so it's told only once. It's empty when there's nothing to tell.
 func (sel simSelection) NoticeKey() string {
-	if !sel.Fallback {
+	switch {
+	case sel.Fallback && sel.Ambiguous:
+		return fmt.Sprintf("%s>?", sel.WantedID)
+	case sel.Fallback:
+		return fmt.Sprintf("%s>%s", sel.WantedID, sel.ParticipantID())
+	case sel.SIM != nil && sel.SIM.Uncertain:
+		return "uncertain:" + sel.SIM.ParticipantID
+	default:
 		return ""
 	}
-	return fmt.Sprintf("%s>%s", sel.WantedID, sel.ParticipantID())
+}
+
+// Notice is the room notice for the selection's NoticeKey.
+func (sel simSelection) Notice() string {
+	if sel.Fallback {
+		return sel.FallbackReason()
+	} else if sel.SIM != nil && sel.SIM.Uncertain {
+		return fmt.Sprintf(
+			"The phone reports a %s SIM disabled, and Google Messages' SIM list doesn't say which of its %s SIMs that is. "+
+				"Messages are still sent from this room's SIM, %s, as Google Messages lists it as active. "+
+				"If they fail, choose another SIM with the sim command.",
+			sel.SIM.Carrier, sel.SIM.Carrier, sel.SIM.Describe(),
+		)
+	}
+	return ""
 }
 
 // FallbackReason explains a fallback in a room notice.
@@ -244,15 +333,33 @@ func (sel simSelection) FallbackReason() string {
 	} else {
 		wanted = "This room's SIM is no longer on the phone"
 	}
-	if sel.SIM == nil {
+	if sel.SIM == nil && sel.Ambiguous {
+		return wanted + ". The phone's SIM report doesn't say which of Google Messages' SIMs is active, so the bridge " +
+			"doesn't guess another SIM to send from: messages fail until you choose a SIM with the sim command."
+	} else if sel.SIM == nil {
 		return wanted + ", and no other SIM is active. Messages can't be sent until a SIM is active again."
 	}
 	return fmt.Sprintf("%s, so messages are sent from the %s, %s.", wanted, sel.Source, sel.SIM.Describe())
 }
 
+// SendError explains why a message can't be sent when NoSIM is set.
+func (sel simSelection) SendError() string {
+	switch {
+	case sel.Fallback:
+		return sel.FallbackReason()
+	case sel.Ambiguous:
+		return "The phone's SIM report doesn't say which of Google Messages' SIMs is active, so the bridge doesn't " +
+			"guess one: choose a SIM for this room with the sim command."
+	default:
+		return "No SIM is active on the phone, so the message can't be sent."
+	}
+}
+
 // selectSIM picks the SIM a room sends from: the room's own choice (override, matched by
 // participant ID, else by number in case the profile came back with a new ID), else the
-// conversation's default SIM, else the default SMS SIM.
+// conversation's default SIM, else the default SMS SIM. The room's own SIM is used if Google
+// Messages lists it as active even when it's Uncertain, but another one is only picked when it's
+// certain to be active.
 func selectSIM(list []*simEntry, agentSIMs *phoneagent.SIMsEvent, override, overrideNumber, convDefault string) simSelection {
 	if len(list) == 0 {
 		// Settings not received yet: nothing to check against.
@@ -282,7 +389,7 @@ func selectSIM(list []*simEntry, agentSIMs *phoneagent.SIMsEvent, override, over
 	}
 	if convDefault != "" {
 		entry := findSIM(list, convDefault)
-		if entry != nil && entry.Active {
+		if entry != nil && entry.Active && (!sel.Fallback || !entry.Uncertain) {
 			sel.SIM = entry
 			sel.Source = simSourceConversation
 			if sel.WantedID == "" {
@@ -296,8 +403,9 @@ func selectSIM(list []*simEntry, agentSIMs *phoneagent.SIMsEvent, override, over
 			sel.Fallback = true
 		}
 	}
-	sel.SIM = defaultSMSSIM(list, agentSIMs)
+	sel.SIM, sel.Ambiguous = defaultSMSSIM(list, agentSIMs)
 	sel.Source = simSourceDefault
+	sel.NoSIM = sel.SIM == nil
 	return sel
 }
 
@@ -382,8 +490,8 @@ func formatSIMList(list []*simEntry, current *simEntry) string {
 // simTopic is the room topic showing the SIM a room sends from.
 func simTopic(sel simSelection) string {
 	if sel.SIM == nil {
-		if sel.Fallback {
-			return "SIM: none active"
+		if sel.NoSIM {
+			return "SIM: none usable"
 		}
 		return ""
 	}

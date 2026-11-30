@@ -122,14 +122,14 @@ func fnSIM(ce *commands.Event) {
 
 func describeRoomSIM(meta *PortalMetadata, sel simSelection) string {
 	if sel.SIM == nil {
-		if sel.Fallback {
-			return "This room's SIM is gone and no other SIM is active."
+		if sel.NoSIM {
+			return sel.SendError()
 		}
 		return "Google Messages hasn't reported which SIM this room uses yet."
 	}
 	desc := fmt.Sprintf("This room sends from SIM %d, %s (%s).", sel.SIM.Index, sel.SIM.Describe(), sel.Source)
-	if sel.Fallback {
-		desc += " " + sel.FallbackReason()
+	if notice := sel.Notice(); notice != "" {
+		desc += " " + notice
 	} else if meta.SIMOverride == "" {
 		desc += " It follows the SIM the phone uses for the conversation."
 	}
