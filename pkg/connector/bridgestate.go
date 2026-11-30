@@ -56,6 +56,7 @@ const (
 	GMSwitchedToGoogleLogin     status.BridgeStateErrorCode = "gm-switched-to-google-login"
 	GMPairedPhoneGone           status.BridgeStateErrorCode = "gm-paired-phone-gone"
 	GMAuthRetrying              status.BridgeStateErrorCode = "gm-auth-retrying"
+	GMStreamInvalid             status.BridgeStateErrorCode = "gm-stream-invalid"
 )
 
 func init() {
@@ -85,6 +86,7 @@ func init() {
 		GMSwitchedToGoogleLogin:     "You switched to Google account pairing, please log in to continue using SMS/RCS",
 		GMPairedPhoneGone:           "Google Messages on your phone was reset or moved to another phone, please re-link the connection to continue using SMS/RCS",
 		GMAuthRetrying:              "Google rejected the bridge's credentials, the bridge is refreshing them and will keep retrying for a while",
+		GMStreamInvalid:             "Google Messages keeps answering with something other than messages (e.g. a sign-in page). The bridge keeps retrying; if this doesn't clear up, sign in again.",
 	})
 }
 
@@ -154,8 +156,12 @@ func authRecoveryExhaustedCode(err error, googleAccount bool) status.BridgeState
 
 // listenErrorCode is the bridge state error for a temporary long polling error.
 func listenErrorCode(err error) status.BridgeStateErrorCode {
-	if errors.Is(err, libgm.ErrAuthRecovering) {
+	switch {
+	case errors.Is(err, libgm.ErrAuthRecovering):
 		return GMAuthRetrying
+	case errors.Is(err, libgm.ErrLongPollStreamInvalid):
+		return GMStreamInvalid
+	default:
+		return GMListenError
 	}
-	return GMListenError
 }
