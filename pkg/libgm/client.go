@@ -151,10 +151,10 @@ type Client struct {
 	sessionHandler *SessionHandler
 
 	longPollingConn atomic.Pointer[io.ReadCloser]
-	listenID        int
+	listenID        atomic.Int64
 	skipCount       int
 	hmacFailures    atomic.Int32
-	disconnecting   bool
+	disconnecting   atomic.Bool
 
 	pingInterval             time.Duration
 	alertTimeoutCount        int
@@ -170,6 +170,11 @@ type Client struct {
 	recentUpdatesPtr int
 
 	conversationsFetchedOnce bool
+
+	authFailures          authFailureTracker
+	authRefreshLock       sync.Mutex
+	lastAuthRefresh       time.Time
+	lastAuthRefreshResult authRefreshResult
 
 	GaiaHackyDeviceSwitcher int
 
@@ -294,6 +299,24 @@ func (c *Client) Connect(ctx context.Context) error {
 			return fmt.Errorf("failed to refresh auth token: %w", err)
 		}
 		c.Logger.Warn().Err(err).Msg("Transient error refreshing auth token on connect, will retry in long polling loop")
+	}
+	c.startLongPolling(ctx)
+	return nil
+}
+
+// ConnectWithAuthRecovery connects an existing session like Connect, but a token refresh that Google rejects
+// doesn't fail the call: the long polling loop retries it with the same bounded recovery it uses for rejected
+// polling requests, and sends ListenFatalError only if Google keeps rejecting the credentials. Use Connect
+// right after logging in, where bad credentials should fail synchronously.
+func (c *Client) ConnectWithAuthRecovery(ctx context.Context) error {
+	if err := c.checkLoggedIn(); err != nil {
+		return err
+	}
+	err := c.refreshAuthTokenOpts(ctx, nil, false)
+	if errors.Is(err, events.ErrRequestedEntityNotFound) {
+		return fmt.Errorf("failed to refresh auth token: %w", err)
+	} else if err != nil {
+		c.Logger.Warn().Err(err).Msg("Error refreshing auth token on connect, will retry in long polling loop")
 	}
 	c.startLongPolling(ctx)
 	return nil
@@ -445,7 +468,7 @@ func (c *Client) fetchConfig(ctx context.Context) (*gmproto.Config, error) {
 
 	resp, err := c.http.Do(req)
 	if resp != nil {
-		c.AuthData.UpdateCookiesFromResponse(resp)
+		c.updateCookiesFromResponse(resp)
 	}
 	config, err := typedHTTPResponse[*gmproto.Config](resp, err)
 	if err != nil {
@@ -526,7 +549,12 @@ func isFatalRefreshError(err error) bool {
 }
 
 func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
-	if c.AuthData.Browser == nil || (time.Until(c.AuthData.TachyonExpiry) > RefreshTachyonBuffer && pushKeyOverride == nil) {
+	return c.refreshAuthTokenOpts(c.Logger.WithContext(context.TODO()), pushKeyOverride, false)
+}
+
+// refreshAuthTokenOpts refreshes the tachyon token if it expires soon, if push keys are given, or if force is set.
+func (c *Client) refreshAuthTokenOpts(ctx context.Context, pushKeyOverride *PushKeys, force bool) error {
+	if c.AuthData.Browser == nil || (time.Until(c.AuthData.TachyonExpiry) > RefreshTachyonBuffer && pushKeyOverride == nil && !force) {
 		return nil
 	}
 	jwk := c.AuthData.RefreshKey
@@ -561,7 +589,7 @@ func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
 	}
 	c.Logger.Debug().
 		Time("tachyon_expiry", c.AuthData.TachyonExpiry).
-		Bool("force_refresh", pushKeyOverride != nil).
+		Bool("force_refresh", pushKeyOverride != nil || force).
 		Bool("include_push_keys", moreParams.GetPushReg() != nil).
 		Msg("Refreshing auth token")
 
@@ -583,7 +611,7 @@ func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
 	}
 
 	resp, err := typedHTTPResponse[*gmproto.RegisterRefreshResponse](
-		c.makeProtobufHTTPRequest(util.RegisterRefreshURL, payload, ContentTypePBLite),
+		c.makeProtobufHTTPRequestContext(ctx, util.RegisterRefreshURL, payload, ContentTypePBLite, false),
 	)
 	if err != nil {
 		return err

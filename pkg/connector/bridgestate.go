@@ -17,7 +17,11 @@
 package connector
 
 import (
+	"errors"
+
 	"maunium.net/go/mautrix/bridgev2/status"
+
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 const PhoneNotRespondingMessage = "Your Google Messages app is not responding. Open the Google Messages app on your phone, ensure messages send, and battery optimization is off. If needed, remove and re-add the connection."
@@ -51,6 +55,7 @@ const (
 	GMPhoneNotResponding        status.BridgeStateErrorCode = "gm-phone-not-responding"
 	GMSwitchedToGoogleLogin     status.BridgeStateErrorCode = "gm-switched-to-google-login"
 	GMPairedPhoneGone           status.BridgeStateErrorCode = "gm-paired-phone-gone"
+	GMAuthRetrying              status.BridgeStateErrorCode = "gm-auth-retrying"
 )
 
 func init() {
@@ -79,6 +84,7 @@ func init() {
 		GMPhoneNotResponding:        PhoneNotRespondingMessage,
 		GMSwitchedToGoogleLogin:     "You switched to Google account pairing, please log in to continue using SMS/RCS",
 		GMPairedPhoneGone:           "Google Messages on your phone was reset or moved to another phone, please re-link the connection to continue using SMS/RCS",
+		GMAuthRetrying:              "Google rejected the bridge's credentials, the bridge is refreshing them and will keep retrying for a while",
 	})
 }
 
@@ -118,7 +124,7 @@ func (gc *GMClient) FillBridgeState(state status.BridgeState) status.BridgeState
 		}
 		if gc.longPollingError != nil {
 			state.StateEvent = status.StateTransientDisconnect
-			state.Error = GMListenError
+			state.Error = listenErrorCode(gc.longPollingError)
 			state.Info["go_error"] = gc.longPollingError.Error()
 		}
 		if gc.browserInactiveType != "" {
@@ -131,4 +137,12 @@ func (gc *GMClient) FillBridgeState(state status.BridgeState) status.BridgeState
 		}
 	}
 	return state
+}
+
+// listenErrorCode is the bridge state error for a temporary long polling error.
+func listenErrorCode(err error) status.BridgeStateErrorCode {
+	if errors.Is(err, libgm.ErrAuthRecovering) {
+		return GMAuthRetrying
+	}
+	return GMListenError
 }
