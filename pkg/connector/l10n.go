@@ -33,4 +33,10 @@ var (
 	msgStepEmojiInstructions     = L.Define("login.step.emoji.instructions", "Tap the emoji on the Google Messages app on your phone")
 	msgStepReauthInstructions    = L.Define("login.step.reauth.instructions", "Successfully re-authenticated")
 	msgStepCompleteInstructions  = L.Define("login.step.complete.instructions", "Successfully logged in")
+
+	msgStepConfirmPhoneInstructions = L.Define("login.step.confirm_phone.instructions", "The phone paired, but the bridge couldn't check that it's the phone of login {login_id}: it couldn't compare the SIM phone numbers. Moving the login to another phone would show that phone's chats in this login's rooms.")
+	msgFieldConfirmPhoneName        = L.Define("login.field.confirm_phone.name", "confirmation that this is the same phone")
+	msgFieldConfirmPhoneDescription = L.Define("login.field.confirm_phone.description", "Enter `confirm` if you paired the same phone as before, or `cancel` to remove the new pairing and keep the login unchanged.")
+	msgOptionConfirmPhone           = L.Define("login.field.confirm_phone.option.confirm", "it's the same phone")
+	msgOptionCancelPhone            = L.Define("login.field.confirm_phone.option.cancel", "cancel the re-login")
 )

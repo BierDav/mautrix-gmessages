@@ -44,7 +44,7 @@ func (gc *GMClient) RegisterPushNotifications(ctx context.Context, pushType brid
 		return err
 	}
 	if needsUpdate {
-		err = gc.UserLogin.Save(ctx)
+		err = gc.saveLogin(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to save user login after updating push keys: %w", err)
 		}

@@ -171,6 +171,13 @@ func (r *reactivator) stopLocked() {
 	}
 }
 
+// current reports whether an attempt of generation gen is still wanted, i.e. the reactivator wasn't stopped.
+func (r *reactivator) current(gen uint64) bool {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	return gen == r.gen
+}
+
 func (r *reactivator) hasGivenUp() bool {
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -215,8 +222,11 @@ func (gc *GMClient) armReactivate(log zerolog.Logger, gen uint64, delay time.Dur
 }
 
 func (gc *GMClient) autoReactivate(log zerolog.Logger, gen uint64) {
-	cli := gc.Client
-	if gc.browserInactiveType == "" {
+	cli, ctx := gc.Client, gc.sessionContext()
+	if !gc.reactivate.current(gen) || ctx.Err() != nil {
+		log.Debug().Msg("Client was disconnected, not reactivating")
+		return
+	} else if gc.browserInactiveType == "" {
 		log.Info().Msg("Bridge session became active on its own, not reactivating")
 		gc.reactivate.settled(gen)
 		return
@@ -225,7 +235,7 @@ func (gc *GMClient) autoReactivate(log zerolog.Logger, gen uint64) {
 		return
 	}
 	log.Info().Msg("Reactivating bridge session")
-	if err := cli.SetActiveSession(log.WithContext(gc.Main.br.BackgroundCtx)); err != nil {
+	if err := cli.SetActiveSession(log.WithContext(ctx)); err != nil {
 		log.Warn().Err(err).Msg("Failed to reactivate bridge session, trying again later")
 		// Counts as another attempt, so failures are bounded the same way.
 		delay, attempt, res := gc.reactivate.failed(gen, gc.reactivateInitialDelay())
@@ -272,7 +282,7 @@ func fnSetActive(ce *commands.Event) {
 		if !gc.sessionSave.running() {
 			// The bridge disconnected the client, so connect it like at startup, which also resumes saving
 			// the credentials.
-			gc.Connect(context.WithoutCancel(ctx))
+			gc.reconnect(context.WithoutCancel(ctx))
 		} else if err := gc.Client.Reconnect(context.WithoutCancel(ctx)); err != nil {
 			ce.Reply("Failed to reconnect: %v", err)
 			return

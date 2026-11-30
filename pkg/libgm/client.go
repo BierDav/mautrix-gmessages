@@ -467,6 +467,7 @@ func (c *Client) ConnectBackground(ctx context.Context) error {
 }
 
 func (c *Client) postConnect() {
+	gen := c.sessionGen.Load()
 	time.Sleep(2 * time.Second)
 	if c.skipCount > 0 {
 		c.Logger.Warn().Int("skip_count", c.skipCount).Msg("Skip count is non-zero in postConnect, waiting longer")
@@ -478,7 +479,9 @@ func (c *Client) postConnect() {
 		}
 		c.triggerEvent(&events.HackySetActiveMayFail{})
 	}
-	ctx := c.Logger.WithContext(context.TODO())
+	// Bound to the session that connected: after a disconnect, its requests (such as making this session
+	// the active one) are no longer sent.
+	ctx := withSessionGen(c.Logger.WithContext(context.TODO()), gen)
 	c.Logger.Debug().Msg("Sending acks before get updates request")
 	c.sessionHandler.sendAckRequest()
 	time.Sleep(1 * time.Second)

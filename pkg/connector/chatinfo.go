@@ -169,7 +169,7 @@ func (gc *GMClient) wrapChatInfo(ctx context.Context, conv *gmproto.Conversation
 		members.PowerLevels.EventsDefault = ptr.Ptr(0)
 	}
 	if userLoginChanged {
-		err := gc.UserLogin.Save(ctx)
+		err := gc.saveLogin(ctx)
 		if err != nil {
 			log.Warn().Msg("Failed to save user login")
 		}
