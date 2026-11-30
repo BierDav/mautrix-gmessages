@@ -92,6 +92,9 @@ func TestAuthFailureTrackerNeedsRepeatedRejections(t *testing.T) {
 func TestAuthFailureTrackerConfirmsCookieRejection(t *testing.T) {
 	var tr authFailureTracker
 	start := time.Now()
+	for range len(authRetryBackoff) {
+		tr.record(0, start, authFailureUnconfirmed)
+	}
 	if giveUp, backoff, _ := tr.record(0, start, authFailureCookieRejected); giveUp || backoff != cookieRejectionConfirmation {
 		t.Fatalf("first rejection gave up = %t, backoff = %s", giveUp, backoff)
 	}
