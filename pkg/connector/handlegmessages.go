@@ -1542,7 +1542,7 @@ func (m *MessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Port
 		}
 	}
 	converted := m.g.ConvertGoogleMessage(ctx, portal, intent, m.WrappedMessage, true)
-	if m.recoveredLate {
+	if m.recoveredLate && m.g.recoveredMessageDelayed(ctx, portal, m.Message) {
 		annotateDelayed(converted, m.GetTimestamp())
 	}
 	return converted, nil

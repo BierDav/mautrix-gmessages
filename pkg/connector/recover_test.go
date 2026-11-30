@@ -91,3 +91,13 @@ func TestAnnotateDelayed(t *testing.T) {
 
 	annotateDelayed(nil, ts)
 }
+
+// A recovered message whose live event was pushed after the recovery queued it isn't labelled as
+// delayed, nor one with no newer bridged message by the time it's sent.
+func TestKeepDelayedNote(t *testing.T) {
+	ts := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	assert.True(t, keepDelayedNote(false, ts, ts.Add(time.Second)))
+	assert.False(t, keepDelayedNote(true, ts, ts.Add(time.Second)), "pushed live meanwhile")
+	assert.False(t, keepDelayedNote(false, ts, ts), "nothing newer")
+	assert.False(t, keepDelayedNote(false, ts, time.Time{}), "nothing bridged")
+}
