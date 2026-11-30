@@ -565,25 +565,31 @@ func (gc *GMClient) sessionRef() sessionRef {
 // invalidateSession drops the pairing and/or the cookies of the session in ref and sends state. It does
 // nothing if the login's session changed since ref was taken (a re-login or another invalidation), or if the
 // cookies changed since Google rejected them, so a late invalidation can't drop newer credentials.
+//
+// ctx is only used for logging: the client's connection, which ctx may belong to, ends here, and the
+// invalidation must still be saved.
 func (gc *GMClient) invalidateSession(ctx context.Context, ref sessionRef, state status.BridgeState, deletePairing, deleteCookies bool) {
+	log := zerolog.Ctx(ctx)
 	gc.sessionLock.Lock()
 	defer gc.sessionLock.Unlock()
 	if gc.replaced.Load() || gc.Meta.Session == nil {
 		return
 	} else if gc.Meta.Session != ref.session {
-		zerolog.Ctx(ctx).Debug().Msg("Not invalidating a session that was replaced since")
+		log.Debug().Msg("Not invalidating a session that was replaced since")
 		return
-	} else if ref.cookieVersion != nil && ref.session.CookiesVersion() != *ref.cookieVersion {
+	}
+	// Disconnect first: it ends libgm's session generation, so that no request still in flight can change
+	// the credentials (e.g. install rotated cookies) after the check below or bring back the ones dropped.
+	gc.disconnect()
+	if ref.cookieVersion != nil && ref.session.CookiesVersion() != *ref.cookieVersion {
 		// The polling gave up, but the session has other cookies by now: connect again to check them.
-		zerolog.Ctx(ctx).Info().Msg("Not dropping cookies that changed since Google rejected them, reconnecting")
+		log.Info().Msg("Not dropping cookies that changed since Google rejected them, reconnecting")
 		go gc.reconnect(gc.UserLogin.Log.WithContext(gc.Main.br.BackgroundCtx))
 		return
 	}
 	if gc.Meta.Session.IsGoogleAccount() && deleteCookies && (state.Error == GMLoggedOut401 || state.Error == GMLoggedOutInvalidCreds) {
 		state.Error = GMNotLoggedInCanReauth
 	}
-	// Disconnect first, so that a request still in flight can't bring back the credentials dropped below.
-	gc.disconnect()
 	if deletePairing && deleteCookies {
 		gc.Meta.Session = nil
 	} else if deletePairing {
@@ -593,9 +599,13 @@ func (gc *GMClient) invalidateSession(ctx context.Context, ref sessionRef, state
 	} else {
 		panic(fmt.Errorf("invalid invalidateSession call with both deletePairing and deleteCookies set to false"))
 	}
-	err := gc.saveLogin(ctx)
+	// Not ctx: the disconnect above cancels the connection's context, and the invalidation has to be saved,
+	// or a restart would load the dropped credentials again.
+	saveCtx, cancel := context.WithTimeout(log.WithContext(gc.Main.br.BackgroundCtx), 30*time.Second)
+	err := gc.saveLogin(saveCtx)
+	cancel()
 	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Msg("Failed to save user login after invalidating session")
+		log.Err(err).Msg("Failed to save user login after invalidating session")
 	}
 	if deletePairing {
 		gc.Client = nil

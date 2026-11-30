@@ -319,6 +319,16 @@ type Client struct {
 	// invalidated can't bring the old credentials back. It's changed with AuthData.lock held.
 	sessionGen atomic.Uint64
 
+	// connLock serializes starting and stopping long polling (Connect, Reconnect, Disconnect), so that a loop
+	// is never started for a session that a concurrent Disconnect ended. It guards conn*.
+	connLock sync.Mutex
+	// connBase is the context of the current connection: set by Connect and cleared by Disconnect. Reconnect
+	// only works while it's set, so a client that was disconnected (or replaced) can't start polling again.
+	connBase context.Context
+	// connCancel cancels the context of the current long polling loop and the work that belongs to it
+	// (pinger, post-connect requests). Reconnect and Disconnect call it.
+	connCancel context.CancelFunc
+
 	GaiaHackyDeviceSwitcher int
 
 	PairCallback atomic.Pointer[func(data *gmproto.PairedData)]
@@ -423,7 +433,18 @@ func (c *Client) checkLoggedIn() error {
 	return nil
 }
 
-func (c *Client) startLongPolling(ctx context.Context) {
+// startLongPolling starts a long polling loop for session generation gen, with connLock held. base is the
+// context of the connection: the loop runs in a context derived from it that's cancelled when the loop is
+// replaced (Reconnect) or the client is disconnected. It fails if the client was disconnected after gen.
+func (c *Client) startLongPolling(base context.Context, gen uint64) error {
+	if c.sessionGen.Load() != gen {
+		return ErrClientDisconnected
+	}
+	if c.connCancel != nil {
+		c.connCancel()
+	}
+	ctx, cancel := context.WithCancel(base)
+	c.connBase, c.connCancel = base, cancel
 	c.bumpNextDataReceiveCheck(10 * time.Minute)
 
 	//webEncryptionKeyResponse, err := c.GetWebEncryptionKey()
@@ -431,15 +452,23 @@ func (c *Client) startLongPolling(ctx context.Context) {
 	//	return fmt.Errorf("failed to get web encryption key: %w", err)
 	//}
 	//c.updateWebEncryptionKey(webEncryptionKeyResponse.GetKey())
-	listener := c.newListener()
-	go c.doLongPoll(ctx, listener, true, false, func() { c.postConnect(listener.gen) })
+	go c.doLongPoll(ctx, c.newListenerLocked(), true, false, c.postConnect)
 	c.sessionHandler.startAckInterval()
+	return nil
+}
+
+// connect starts the long polling of a new connection, unless the client was disconnected after gen.
+func (c *Client) connect(ctx context.Context, gen uint64) error {
+	c.connLock.Lock()
+	defer c.connLock.Unlock()
+	return c.startLongPolling(ctx, gen)
 }
 
 func (c *Client) Connect(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
+	gen := c.sessionGen.Load()
 	c.authFailures.resetSession(false)
 
 	// Refresh the auth token here rather than leaving it to the long polling loop, so that
@@ -452,8 +481,7 @@ func (c *Client) Connect(ctx context.Context) error {
 		}
 		c.Logger.Warn().Err(err).Msg("Transient error refreshing auth token on connect, will retry in long polling loop")
 	}
-	c.startLongPolling(ctx)
-	return nil
+	return c.connect(ctx, gen)
 }
 
 // ConnectWithAuthRecovery connects an existing session like Connect, but a token refresh that Google rejects
@@ -469,6 +497,7 @@ func (c *Client) ConnectWithAuthRecovery(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
+	gen := c.sessionGen.Load()
 	noEmail := c.AuthData.IsGoogleAccount() && c.Config != nil && c.Config.GetDeviceInfo().GetEmail() == ""
 	c.authFailures.resetSession(noEmail)
 	err := c.refreshAuthTokenOpts(ctx, nil, false)
@@ -477,8 +506,7 @@ func (c *Client) ConnectWithAuthRecovery(ctx context.Context) error {
 	} else if err != nil {
 		c.Logger.Warn().Err(err).Msg("Error refreshing auth token on connect, will retry in long polling loop")
 	}
-	c.startLongPolling(ctx)
-	return nil
+	return c.connect(ctx, gen)
 }
 
 func (c *Client) ConnectBackground(ctx context.Context) error {
@@ -497,27 +525,35 @@ func (c *Client) ConnectBackground(ctx context.Context) error {
 // tests can shorten it.
 var postConnectDelay = 2 * time.Second
 
-// postConnect makes the session active after the long polling of session generation gen connected. It stops
-// once the client was disconnected after gen, so it never sends requests for a later session.
-func (c *Client) postConnect(gen uint64) {
-	// Bound to the session that connected: after a disconnect, its requests (such as making this session
-	// the active one) are no longer sent.
-	ctx := withSessionGen(c.Logger.WithContext(context.TODO()), gen)
+// postConnect makes the session active after the long polling connected. ctx is the long polling loop's
+// context, bound to its session generation: postConnect stops once it's cancelled (the loop was replaced or
+// the client disconnected) or the client was disconnected after that generation, so it never sends requests
+// for a later session or a replaced loop.
+func (c *Client) postConnect(ctx context.Context) {
 	stopped := func() bool {
-		if c.sessionGen.Load() != gen {
+		if _, err := c.requestGen(ctx); err != nil || ctx.Err() != nil {
 			c.Logger.Debug().Msg("Client was disconnected, stopping post-connect")
 			return true
 		}
 		return false
 	}
-	time.Sleep(postConnectDelay)
-	if stopped() {
+	wait := func(d time.Duration) bool {
+		select {
+		case <-time.After(d):
+			return !stopped()
+		case <-ctx.Done():
+			return !stopped()
+		}
+	}
+	if !wait(postConnectDelay) {
 		return
 	}
 	if c.skipCount > 0 {
 		c.Logger.Warn().Int("skip_count", c.skipCount).Msg("Skip count is non-zero in postConnect, waiting longer")
 		for i := 0; i < 3 && c.skipCount > 0; i++ {
-			time.Sleep(1 * time.Second)
+			if !wait(1 * time.Second) {
+				return
+			}
 		}
 		if c.skipCount > 0 {
 			c.Logger.Warn().Int("skip_count", c.skipCount).Msg("Skip count is still non-zero")
@@ -529,8 +565,7 @@ func (c *Client) postConnect(gen uint64) {
 	}
 	c.Logger.Debug().Msg("Sending acks before get updates request")
 	c.sessionHandler.sendAckRequest()
-	time.Sleep(1 * time.Second)
-	if stopped() {
+	if !wait(1 * time.Second) {
 		return
 	}
 	c.Logger.Debug().Msg("Sending get updates request")
@@ -583,8 +618,15 @@ func (c *Client) Disconnect() {
 	if c == nil {
 		return
 	}
+	// Under connLock, so that a Reconnect (e.g. of the ping recovery) can't start polling again after this.
+	c.connLock.Lock()
 	c.endSessionGen()
+	if c.connCancel != nil {
+		c.connCancel()
+	}
+	c.connBase, c.connCancel = nil, nil
 	c.closeLongPolling()
+	c.connLock.Unlock()
 	c.authFailures.resetSession(false)
 	c.sessionHandler.stopAckInterval()
 	// Fail any requests that are still waiting for a response from the phone:
@@ -607,17 +649,52 @@ func (c *Client) IsLoggedIn() bool {
 	return browser != nil && (!c.AuthData.IsGoogleAccount() || c.AuthData.HasCookies())
 }
 
+// Reconnect replaces the long polling connection of a connected client. If ctx is bound to a session
+// generation (like the contexts of the long polling loop), it only reconnects while the client is still in
+// that generation. It fails with ErrClientDisconnected if the client isn't connected (it was never connected,
+// or was disconnected since), so a late caller can't start polling for a client that was disconnected or
+// replaced.
 func (c *Client) Reconnect(ctx context.Context) error {
+	c.connLock.Lock()
+	gen, err := c.requestGen(ctx)
+	if err == nil && c.connBase == nil {
+		err = ErrClientDisconnected
+	}
+	if err != nil {
+		c.connLock.Unlock()
+		c.Logger.Debug().Err(err).Msg("Not reconnecting, the client was disconnected")
+		return err
+	}
 	c.closeLongPolling()
-	err := c.checkLoggedIn()
+	if err = c.checkLoggedIn(); err == nil {
+		err = c.startLongPolling(c.connBase, gen)
+	} else if c.connCancel != nil {
+		c.connCancel()
+		c.connCancel = nil
+	}
+	c.connLock.Unlock()
 	if err != nil {
 		c.Logger.Err(err).Msg("Failed to reconnect")
 		c.triggerEvent(&events.ListenFatalError{Error: fmt.Errorf("failed to reconnect: %w", err)})
 		return err
 	}
-	c.startLongPolling(ctx)
 	c.Logger.Debug().Msg("Successfully reconnected to server")
 	return nil
+}
+
+// connectAfterPairing replaces the long polling of a pairing that just finished (gen is its session
+// generation) with the connection of the logged-in session, unless the client was disconnected since.
+func (c *Client) connectAfterPairing(gen uint64) error {
+	if err := c.checkLoggedIn(); err != nil {
+		return err
+	}
+	c.connLock.Lock()
+	defer c.connLock.Unlock()
+	if c.sessionGen.Load() != gen {
+		return ErrClientDisconnected
+	}
+	c.closeLongPolling()
+	return c.startLongPolling(c.Logger.WithContext(context.TODO()), gen)
 }
 
 // endSessionGen starts a new session generation, so that requests started before it can no longer change

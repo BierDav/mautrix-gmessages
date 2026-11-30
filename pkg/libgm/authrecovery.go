@@ -91,15 +91,19 @@ const (
 
 // authFailureTracker counts consecutive authentication failures and decides when to give up. It belongs to one
 // session: resetSession (on connect and disconnect) forgets everything and starts a new epoch, so that a check
-// that started before can't count toward the new session.
+// that started before can't count toward the new session. The give-up counters and windows are about one
+// version of the cookies: cookiesSeen starts them over when the cookies change.
 type authFailureTracker struct {
 	lock                 sync.Mutex
 	failures             int
 	rejections           int
-	unconfirmed          int
 	firstFailure         time.Time
 	firstCookieRejection time.Time
-	// cookieVersion is the AuthData cookie version when firstCookieRejection was set.
+	// attempts is the number of checks since the credentials last worked, which sets the backoff. Unlike the
+	// give-up counters it survives cookie changes, so a session whose cookies change on every check still
+	// backs off.
+	attempts int
+	// cookieVersion is the AuthData cookie version that the give-up counters are about.
 	cookieVersion uint64
 	// verifyAccount is set when the session was connected with a config that had no account email. The long
 	// polling loop then confirms the session with the bounded auth recovery before it polls.
@@ -116,9 +120,8 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 	if epoch != t.epoch {
 		return false, 0, true
 	}
-	if kind == authFailureUnconfirmed {
-		t.unconfirmed++
-	} else {
+	t.attempts++
+	if kind != authFailureUnconfirmed {
 		if t.failures == 0 {
 			t.firstFailure = now
 		}
@@ -130,7 +133,7 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 		giveUp = (t.rejections >= authGiveUpRejections && elapsed >= authGiveUpRejectedWindow) ||
 			(t.failures >= authGiveUpRejections && elapsed >= authGiveUpWindow)
 	}
-	backoff = authRetryBackoff[min(t.failures+t.unconfirmed, len(authRetryBackoff))-1]
+	backoff = authRetryBackoff[min(t.attempts, len(authRetryBackoff))-1]
 	if kind == authFailureRejected {
 		// The recovery worked, so the cookies weren't rejected conclusively: start the confirmation over.
 		t.firstCookieRejection = time.Time{}
@@ -152,10 +155,10 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 func (t *authFailureTracker) reset() bool {
 	t.lock.Lock()
 	defer t.lock.Unlock()
-	hadFailures := t.failures > 0 || t.unconfirmed > 0
+	hadFailures := t.attempts > 0
 	t.failures = 0
 	t.rejections = 0
-	t.unconfirmed = 0
+	t.attempts = 0
 	t.firstFailure = time.Time{}
 	t.firstCookieRejection = time.Time{}
 	return hadFailures
@@ -169,20 +172,24 @@ func (t *authFailureTracker) resetSession(verifyAccount bool) {
 	defer t.lock.Unlock()
 	t.failures = 0
 	t.rejections = 0
-	t.unconfirmed = 0
+	t.attempts = 0
 	t.firstFailure = time.Time{}
 	t.firstCookieRejection = time.Time{}
 	t.verifyAccount = verifyAccount
 	t.epoch++
 }
 
-// cookiesSeen starts the cookie rejection confirmation over if the cookies changed since it started: a
-// rejection only confirms an earlier one when both were about the same cookies.
+// cookiesSeen starts the give-up counters and windows (including the cookie rejection confirmation) over if
+// the cookies changed since they started: failures only add up when they were about the same cookies, so
+// rejections of cookies that were replaced since can't make the client give up on the new ones.
 func (t *authFailureTracker) cookiesSeen(epoch, version uint64) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 	if epoch == t.epoch && version != t.cookieVersion {
 		t.cookieVersion = version
+		t.failures = 0
+		t.rejections = 0
+		t.firstFailure = time.Time{}
 		t.firstCookieRejection = time.Time{}
 	}
 }
@@ -490,6 +497,11 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 	cookies := c.AuthData.CookiesVersion()
 	sent, tagged := sentCookiesVersion(cause)
 	kind := classifyAuthCheck(res, accountCheck, tagged && sent == cookies && c.isCookieRejection(cause))
+	if tagged && sent != cookies && kind == authFailureRejected {
+		// The request carried cookies that were replaced since (e.g. a long poll that was rejected late),
+		// and the recovery worked on the current ones: the rejection says nothing about them.
+		kind = authFailureUnconfirmed
+	}
 	c.authFailures.cookiesSeen(epoch, cookies)
 	giveUp, backoff, stale := c.authFailures.record(epoch, time.Now(), kind)
 	if stale {

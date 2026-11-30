@@ -76,7 +76,7 @@ func (c *Client) completePairing(data *gmproto.PairedData) {
 			// the phone won't recognize the session the bridge will get unpaired.
 			time.Sleep(2 * time.Second)
 
-			err := c.Reconnect(context.TODO())
+			err := c.connectAfterPairing(gen)
 			if err != nil {
 				c.Logger.Err(err).Msg("Failed to reconnect after pair success")
 			}
