@@ -492,7 +492,7 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 			} else if isFatalRefreshError(err) {
 				log.Err(err).Msg("Error refreshing auth token")
 				errorCount++
-				if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, fmt.Errorf("failed to refresh auth token: %w", err)) {
+				if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, false, fmt.Errorf("failed to refresh auth token: %w", err)) {
 					continue
 				}
 				return false
@@ -512,13 +512,13 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 			time.Sleep(time.Duration(sleepSeconds) * time.Second)
 			continue
 		}
-		if loggedIn && !background && c.verifyAccount.Load() {
+		if loggedIn && !background && c.authFailures.needsAccountCheck() {
 			// Connected with a config that had no account email, which happens when the cookies were signed
 			// out. Confirm the session with the bounded recovery (whose config check clears the flag) instead
 			// of either dropping the cookies over one response or polling with signed-out cookies.
 			log.Warn().Msg("Config had no account email, checking the session before polling")
 			errorCount++
-			if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, ErrNoEmailInConfig) {
+			if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, true, ErrNoEmailInConfig) {
 				continue
 			}
 			return false
@@ -566,7 +566,7 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 				Bytes("resp_body", body).
 				Msg("Error making listen request")
 			errorCount++
-			if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, events.HTTPError{Action: "polling", Resp: resp, Body: body}) {
+			if c.handleListenAuthFailure(ctx, listenID, loggedIn, background, false, events.HTTPError{Action: "polling", Resp: resp, Body: body}) {
 				continue
 			}
 			return false
