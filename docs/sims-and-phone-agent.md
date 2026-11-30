@@ -45,7 +45,10 @@ phone agent when it runs.
   agent) update every room. Rooms whose conversation SIM is gone are
   refetched from the phone (one per second), so the room follows the SIM the
   phone moved the conversation to. Changes arriving during a refresh run it
-  again; disconnecting or logging out stops it.
+  again; disconnecting or logging out stops it, and a change arriving after
+  reconnecting while the stopped refresh is still finishing starts a new one.
+  The refresh waits at most 10 seconds for each room's update, so one busy
+  room doesn't hold up the others.
 - **Display:** the room topic shows `SIM: <label> (<number>)` (option
   `sim_in_topic`), and the `m.bridge` state event has the SIM as its `network`
   section (`{"id": "sim-<participant ID>", "displayname": "SIM: …"}`).
