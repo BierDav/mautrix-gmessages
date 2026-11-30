@@ -76,13 +76,20 @@ type GMClient struct {
 	phoneHasNoSIM          atomic.Bool
 	stallRecoveryRunning   atomic.Bool
 	phoneCheckRunning      atomic.Bool
-	simRefreshRunning      atomic.Bool
-	simRefreshAgain        atomic.Bool
 	simRefreshedOnce       atomic.Bool
 	lastConversationList   atomic.Int64
 	pushStreamGen          atomic.Uint64
 	pushStreamStart        atomic.Int64
 	avatarFetchTimedOutAt  atomic.Int64
+
+	// portalSIMLock guards the SIM fields of portal metadata (see portalSIMState).
+	portalSIMLock sync.Mutex
+	// simRefreshLock guards the state of the room SIM refresh (see onSIMsChanged).
+	simRefreshLock    sync.Mutex
+	simRefreshPending bool
+	simRefreshRunning bool
+	simRefreshCtx     context.Context
+	simRefreshCancel  context.CancelFunc
 
 	simMismatchNoticed   *exsync.Set[string]
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]
@@ -249,6 +256,7 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 }
 
 func (gc *GMClient) Disconnect() {
+	gc.stopSIMRefresh()
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
 	gc.batteryLow = false

@@ -18,7 +18,9 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -42,17 +44,51 @@ func (gc *GMClient) simList() []*simEntry {
 	return buildSIMList(gc.Meta.GetSIMs(), gc.agentSIMs())
 }
 
-// selectPortalSIM returns the SIM a portal sends from right now.
-func (gc *GMClient) selectPortalSIM(meta *PortalMetadata) simSelection {
-	return selectSIM(gc.simList(), gc.agentSIMs(), meta.SIMOverride, meta.SIMOverrideNumber, meta.OutgoingID)
+// portalSIMState is a copy of the SIM fields of a portal's metadata. The portal's event loop
+// writes them, and other goroutines (commands, the SIM refresh, phone agent callbacks) read them,
+// so they're only read and written with GMClient.portalSIMLock held.
+type portalSIMState struct {
+	Override, OverrideNumber string
+	OutgoingID               string
+	SIMID, SIMLabel          string
+	NoticeKey                string
 }
 
-func portalSIMShown(meta *PortalMetadata, sel simSelection) bool {
+func (gc *GMClient) portalSIMState(meta *PortalMetadata) portalSIMState {
+	gc.portalSIMLock.Lock()
+	defer gc.portalSIMLock.Unlock()
+	return portalSIMState{
+		Override:       meta.SIMOverride,
+		OverrideNumber: meta.SIMOverrideNumber,
+		OutgoingID:     meta.OutgoingID,
+		SIMID:          meta.SIMID,
+		SIMLabel:       meta.SIMLabel,
+		NoticeKey:      meta.SIMNoticeKey,
+	}
+}
+
+// updatePortalSIMMeta changes the SIM fields of a portal's metadata with portalSIMLock held.
+func (gc *GMClient) updatePortalSIMMeta(meta *PortalMetadata, fn func(meta *PortalMetadata) bool) bool {
+	gc.portalSIMLock.Lock()
+	defer gc.portalSIMLock.Unlock()
+	return fn(meta)
+}
+
+func (gc *GMClient) selectStateSIM(state portalSIMState) simSelection {
+	return selectSIM(gc.simList(), gc.agentSIMs(), state.Override, state.OverrideNumber, state.OutgoingID)
+}
+
+// selectPortalSIM returns the SIM a portal sends from right now.
+func (gc *GMClient) selectPortalSIM(meta *PortalMetadata) simSelection {
+	return gc.selectStateSIM(gc.portalSIMState(meta))
+}
+
+func portalSIMShown(state portalSIMState, sel simSelection) bool {
 	id, label := "", ""
 	if sel.SIM != nil {
 		id, label = sel.SIM.ParticipantID, sel.SIM.Describe()
 	}
-	return meta.SIMID == id && meta.SIMLabel == label && meta.SIMNoticeKey == sel.NoticeKey()
+	return state.SIMID == id && state.SIMLabel == label && state.NoticeKey == sel.NoticeKey()
 }
 
 // applyPortalSIM stores the SIM a portal sends from in its metadata, and tells the room when it
@@ -67,33 +103,49 @@ func (gc *GMClient) applyPortalSIM(ctx context.Context, portal *bridgev2.Portal,
 	if sel.SIM != nil {
 		id, label = sel.SIM.ParticipantID, sel.SIM.Describe()
 	}
-	if meta.SIMID != id || meta.SIMLabel != label {
+	var prevKey string
+	changed = gc.updatePortalSIMMeta(meta, func(meta *PortalMetadata) bool {
+		prevKey = meta.SIMNoticeKey
+		if meta.SIMID == id && meta.SIMLabel == label {
+			return false
+		}
 		zerolog.Ctx(ctx).Info().
 			Str("prev_sim_id", meta.SIMID).
 			Str("sim_id", id).
 			Str("sim_label", label).
 			Str("sim_source", string(sel.Source)).
 			Bool("sim_fallback", sel.Fallback).
+			Bool("no_sim", sel.NoSIM).
 			Msg("Room's SIM changed")
 		meta.SIMID, meta.SIMLabel = id, label
-		changed = true
-	}
+		return true
+	})
 	key := sel.NoticeKey()
-	if key != meta.SIMNoticeKey {
-		if key != "" {
-			gc.sendSIMNotice(ctx, portal, sel.Notice())
-		} else if meta.SIMNoticeKey != "" && sel.SIM != nil {
-			gc.sendSIMNotice(ctx, portal, fmt.Sprintf("Messages are sent from the %s, %s, again.", sel.Source, sel.SIM.Describe()))
-		}
-		meta.SIMNoticeKey = key
-		changed = true
+	if key == prevKey {
+		return changed
 	}
-	return changed
+	var text string
+	if key != "" {
+		text = sel.Notice()
+	} else if sel.SIM != nil {
+		text = fmt.Sprintf("Messages are sent from the %s, %s, again.", sel.Source, sel.SIM.Describe())
+	}
+	// The room is only told once about each change, so the change is only recorded once the room
+	// was told: without a room yet, or after a failed send, the notice goes out next time.
+	if text != "" && !gc.sendSIMNotice(ctx, portal, text) {
+		return changed
+	}
+	gc.updatePortalSIMMeta(meta, func(meta *PortalMetadata) bool {
+		meta.SIMNoticeKey = key
+		return true
+	})
+	return true
 }
 
-func (gc *GMClient) sendSIMNotice(ctx context.Context, portal *bridgev2.Portal, text string) {
+// sendSIMNotice sends a notice to a portal's room and says whether it was sent.
+func (gc *GMClient) sendSIMNotice(ctx context.Context, portal *bridgev2.Portal, text string) bool {
 	if portal.MXID == "" || text == "" {
-		return
+		return false
 	}
 	_, err := gc.Main.br.Bot.SendMessage(ctx, portal.MXID, event.EventMessage, &event.Content{
 		Parsed: &event.MessageEventContent{MsgType: event.MsgNotice, Body: text},
@@ -101,27 +153,31 @@ func (gc *GMClient) sendSIMNotice(ctx context.Context, portal *bridgev2.Portal, 
 	}, nil)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to send SIM notice")
+		return false
 	}
+	return true
 }
 
 // simChatInfo makes a chat info update that shows the SIM a portal sends from, after setOverride
 // (if not nil) has changed the room's SIM choice.
 func (gc *GMClient) simChatInfo(portal *bridgev2.Portal, setOverride func(meta *PortalMetadata) bool) *bridgev2.ChatInfo {
-	meta := *portal.Metadata.(*PortalMetadata)
+	state := gc.portalSIMState(portal.Metadata.(*PortalMetadata))
 	if setOverride != nil {
-		setOverride(&meta)
+		meta := &PortalMetadata{SIMOverride: state.Override, SIMOverrideNumber: state.OverrideNumber}
+		setOverride(meta)
+		state.Override, state.OverrideNumber = meta.SIMOverride, meta.SIMOverrideNumber
 	}
 	info := &bridgev2.ChatInfo{
 		ExtraUpdates: func(ctx context.Context, portal *bridgev2.Portal) bool {
 			meta := portal.Metadata.(*PortalMetadata)
 			changed := false
 			if setOverride != nil {
-				changed = setOverride(meta)
+				changed = gc.updatePortalSIMMeta(meta, setOverride)
 			}
 			return gc.applyPortalSIM(ctx, portal, gc.selectPortalSIM(meta)) || changed
 		},
 	}
-	gc.setSIMTopic(info, gc.selectPortalSIM(&meta))
+	gc.setSIMTopic(info, gc.selectStateSIM(state))
 	return info
 }
 
@@ -134,10 +190,11 @@ func (gc *GMClient) setSIMTopic(info *bridgev2.ChatInfo, sel simSelection) {
 	}
 }
 
-func (gc *GMClient) queueSIMUpdate(portalKey networkid.PortalKey, info *bridgev2.ChatInfo) {
-	// Queue from another goroutine: with portal_event_buffer 0, queueing blocks on the portal's
-	// event lock, which the caller may hold.
-	go gc.Main.br.QueueRemoteEvent(gc.UserLogin, &simplevent.ChatInfoChange{
+// queueSIMUpdate queues a SIM update into the portal's event loop. With portal_event_buffer 0 it
+// is handled before this returns, so it must not be called while holding the portal's event lock
+// (i.e. from the portal's event loop).
+func (gc *GMClient) queueSIMUpdate(portalKey networkid.PortalKey, info *bridgev2.ChatInfo) bridgev2.EventHandlingResult {
+	return gc.Main.br.QueueRemoteEvent(gc.UserLogin, &simplevent.ChatInfoChange{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatInfoChange,
 			PortalKey: portalKey,
@@ -149,24 +206,84 @@ func (gc *GMClient) queueSIMUpdate(portalKey networkid.PortalKey, info *bridgev2
 	})
 }
 
-// onSIMsChanged updates every room after Google Messages or the phone agent reported another SIM list.
-func (gc *GMClient) onSIMsChanged(ctx context.Context) {
-	if !gc.simRefreshRunning.CompareAndSwap(false, true) {
-		gc.simRefreshAgain.Store(true)
+// simUpdateTimeout is how long commands wait for a room's SIM change to be applied.
+const simUpdateTimeout = 30 * time.Second
+
+// applySIMUpdate changes a room's SIM choice in its event loop and waits until that's done, so
+// that messages sent afterwards already use the new SIM. It must not be called from the portal's
+// event loop.
+func (gc *GMClient) applySIMUpdate(ctx context.Context, portal *bridgev2.Portal, setOverride func(meta *PortalMetadata) bool) error {
+	info := gc.simChatInfo(portal, setOverride)
+	done := make(chan struct{})
+	var once sync.Once
+	update := info.ExtraUpdates
+	info.ExtraUpdates = func(ctx context.Context, portal *bridgev2.Portal) bool {
+		defer once.Do(func() { close(done) })
+		return update(ctx, portal)
+	}
+	res := gc.queueSIMUpdate(portal.PortalKey, info)
+	if !res.Success && !res.Queued {
+		if res.Error != nil {
+			return fmt.Errorf("room SIM update failed: %w", res.Error)
+		}
+		return errors.New("room SIM update was not handled")
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(simUpdateTimeout):
+		return errors.New("timed out waiting for the room SIM update")
+	}
+}
+
+// onSIMsChanged updates every room after Google Messages or the phone agent reported another SIM
+// list. Changes that arrive while a refresh runs make it run again; Disconnect stops it.
+func (gc *GMClient) onSIMsChanged(_ context.Context) {
+	gc.simRefreshLock.Lock()
+	defer gc.simRefreshLock.Unlock()
+	gc.simRefreshPending = true
+	if gc.simRefreshRunning {
 		return
 	}
-	log := gc.UserLogin.Log.With().Str("action", "refresh room SIMs").Logger()
-	go func() {
-		defer gc.simRefreshRunning.Store(false)
-		ctx := log.WithContext(context.WithoutCancel(ctx))
-		for {
-			gc.refreshAllPortalSIMs(ctx)
-			if !gc.simRefreshAgain.Swap(false) {
-				return
-			}
-		}
-	}()
+	if gc.simRefreshCtx == nil || gc.simRefreshCtx.Err() != nil {
+		log := gc.UserLogin.Log.With().Str("action", "refresh room SIMs").Logger()
+		gc.simRefreshCtx, gc.simRefreshCancel = context.WithCancel(log.WithContext(gc.Main.br.BackgroundCtx))
+	}
+	gc.simRefreshRunning = true
+	go gc.simRefreshLoop(gc.simRefreshCtx)
 }
+
+func (gc *GMClient) simRefreshLoop(ctx context.Context) {
+	for {
+		gc.simRefreshLock.Lock()
+		if !gc.simRefreshPending || ctx.Err() != nil {
+			// Checked and cleared under the same lock as onSIMsChanged sets it, so no change is lost
+			gc.simRefreshRunning = false
+			gc.simRefreshLock.Unlock()
+			return
+		}
+		gc.simRefreshPending = false
+		gc.simRefreshLock.Unlock()
+		gc.refreshAllPortalSIMs(ctx)
+	}
+}
+
+// stopSIMRefresh cancels a running SIM refresh, e.g. after logging out.
+func (gc *GMClient) stopSIMRefresh() {
+	gc.simRefreshLock.Lock()
+	defer gc.simRefreshLock.Unlock()
+	if gc.simRefreshCancel != nil {
+		gc.simRefreshCancel()
+		gc.simRefreshCtx, gc.simRefreshCancel = nil, nil
+	}
+	// Refresh on the first settings after connecting again
+	gc.simRefreshedOnce.Store(false)
+}
+
+// simRefetchInterval spaces out the conversations fetched from the phone after a SIM list change.
+const simRefetchInterval = time.Second
 
 func (gc *GMClient) refreshAllPortalSIMs(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
@@ -182,6 +299,9 @@ func (gc *GMClient) refreshAllPortalSIMs(ctx context.Context) {
 	var updated int
 	var stale []string
 	for _, up := range userPortals {
+		if ctx.Err() != nil {
+			return
+		}
 		portal, err := gc.Main.br.GetExistingPortalByKey(ctx, up.Portal)
 		if err != nil {
 			log.Err(err).Stringer("portal_key", up.Portal).Msg("Failed to get portal to refresh SIM")
@@ -189,14 +309,14 @@ func (gc *GMClient) refreshAllPortalSIMs(ctx context.Context) {
 		} else if portal == nil || portal.MXID == "" {
 			continue
 		}
-		meta := portal.Metadata.(*PortalMetadata)
-		if entry := findSIM(list, meta.OutgoingID); meta.OutgoingID != "" && (entry == nil || !entry.Active) {
+		state := gc.portalSIMState(portal.Metadata.(*PortalMetadata))
+		if entry := findSIM(list, state.OutgoingID); state.OutgoingID != "" && (entry == nil || !entry.Active) {
 			// The phone may have moved the conversation to another SIM: ask it.
 			if convID, err := gc.ParsePortalID(portal.ID); err == nil {
 				stale = append(stale, convID)
 			}
 		}
-		if !portalSIMShown(meta, gc.selectPortalSIM(meta)) {
+		if !portalSIMShown(state, gc.selectStateSIM(state)) {
 			gc.queueSIMUpdate(portal.PortalKey, gc.simChatInfo(portal, nil))
 			updated++
 		}
@@ -207,11 +327,12 @@ func (gc *GMClient) refreshAllPortalSIMs(ctx context.Context) {
 		Int("conversations_to_refetch", len(stale)).
 		Msg("Refreshed room SIMs after SIM list change")
 	for _, convID := range stale {
-		if ctx.Err() != nil {
-			return
-		}
 		gc.refreshConversationSIM(ctx, convID)
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(simRefetchInterval):
+		}
 	}
 }
 
@@ -251,8 +372,8 @@ func (gc *GMClient) existingPortalSIMChoice(ctx context.Context, conv *gmproto.C
 	if err != nil || portal == nil {
 		return "", ""
 	}
-	meta := portal.Metadata.(*PortalMetadata)
-	return meta.SIMOverride, meta.SIMOverrideNumber
+	state := gc.portalSIMState(portal.Metadata.(*PortalMetadata))
+	return state.Override, state.OverrideNumber
 }
 
 // messageProtocol says how a message was sent, from Google's message type
@@ -283,7 +404,7 @@ func (gc *GMClient) addProtocolInfo(ctx context.Context, portal *bridgev2.Portal
 	simID := msg.GetParticipantID()
 	source := "message"
 	if !gc.Meta.IsSelfParticipantID(simID) {
-		simID = portal.Metadata.(*PortalMetadata).OutgoingID
+		simID = gc.portalSIMState(portal.Metadata.(*PortalMetadata)).OutgoingID
 		source = "conversation"
 	}
 	if entry := findSIM(gc.simList(), simID); entry != nil {
@@ -299,7 +420,8 @@ func (gc *GMClient) addProtocolInfo(ctx context.Context, portal *bridgev2.Portal
 	}
 }
 
-// setPortalSIMOverride makes a conversation's room send from the given SIM, creating the portal row if needed.
+// setPortalSIMOverride makes a conversation's room send from the given SIM, creating the portal row
+// if needed. If the room exists, the change is applied before this returns.
 func (gc *GMClient) setPortalSIMOverride(ctx context.Context, portalKey networkid.PortalKey, entry *simEntry) error {
 	portal, err := gc.Main.br.GetPortalByKey(ctx, portalKey)
 	if err != nil {
@@ -312,10 +434,9 @@ func (gc *GMClient) setPortalSIMOverride(ctx context.Context, portalKey networki
 	}
 	if portal.MXID != "" {
 		// The room exists, so update it through its event loop
-		gc.queueSIMUpdate(portalKey, gc.simChatInfo(portal, setOverride))
-		return nil
+		return gc.applySIMUpdate(ctx, portal, setOverride)
 	}
-	if setOverride(portal.Metadata.(*PortalMetadata)) {
+	if gc.updatePortalSIMMeta(portal.Metadata.(*PortalMetadata), setOverride) {
 		err = portal.Save(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to save portal SIM: %w", err)

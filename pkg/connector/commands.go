@@ -70,17 +70,19 @@ func fnSIM(ce *commands.Event) {
 	}
 	list := gc.simList()
 	var meta *PortalMetadata
+	var state portalSIMState
 	var current simSelection
 	if ce.Portal != nil {
 		if portalMeta, ok := ce.Portal.Metadata.(*PortalMetadata); ok && ce.Portal.Receiver == gc.UserLogin.ID {
 			meta = portalMeta
-			current = gc.selectPortalSIM(meta)
+			state = gc.portalSIMState(meta)
+			current = gc.selectStateSIM(state)
 		}
 	}
 	if len(ce.Args) == 0 {
 		reply := formatSIMList(list, current.SIM)
 		if meta != nil {
-			reply += "\n\n" + describeRoomSIM(meta, current)
+			reply += "\n\n" + describeRoomSIM(state, current)
 			reply += "\n\nUse `$cmdprefix sim <number>` to send from another SIM in this room, or `$cmdprefix sim auto` to follow the phone."
 		}
 		ce.Reply(reply)
@@ -116,11 +118,17 @@ func fnSIM(ce *commands.Event) {
 		}
 		reply = fmt.Sprintf("This room now sends from SIM %d, %s.", entry.Index, entry.Describe())
 	}
-	gc.queueSIMUpdate(ce.Portal.PortalKey, gc.simChatInfo(ce.Portal, setOverride))
+	// Apply the change before replying, so that a message sent right after the reply already
+	// uses the new SIM
+	if err := gc.applySIMUpdate(ce.Ctx, ce.Portal, setOverride); err != nil {
+		ce.Log.Err(err).Msg("Failed to change room SIM")
+		ce.Reply("Failed to change this room's SIM: %v", err)
+		return
+	}
 	ce.Reply(reply)
 }
 
-func describeRoomSIM(meta *PortalMetadata, sel simSelection) string {
+func describeRoomSIM(state portalSIMState, sel simSelection) string {
 	if sel.SIM == nil {
 		if sel.NoSIM {
 			return sel.SendError()
@@ -130,7 +138,7 @@ func describeRoomSIM(meta *PortalMetadata, sel simSelection) string {
 	desc := fmt.Sprintf("This room sends from SIM %d, %s (%s).", sel.SIM.Index, sel.SIM.Describe(), sel.Source)
 	if notice := sel.Notice(); notice != "" {
 		desc += " " + notice
-	} else if meta.SIMOverride == "" {
+	} else if state.Override == "" {
 		desc += " It follows the SIM the phone uses for the conversation."
 	}
 	return desc
