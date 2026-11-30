@@ -2,13 +2,19 @@ package libgm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 )
@@ -49,6 +55,8 @@ var (
 	authGiveUpWindow = 30 * time.Minute
 	// minAuthRefreshInterval collapses the refreshes of requests that are rejected at the same time.
 	minAuthRefreshInterval = 20 * time.Second
+	// A documented cookie rejection followed by a rejected rotation or refresh gets a shorter confirmation.
+	cookieRejectionConfirmation = 25 * time.Second
 )
 
 // authFailureKind is what one check after a rejection showed.
@@ -61,6 +69,8 @@ const (
 	// authFailureRefreshRejected: Google rejected the refresh too (401/403, or a config without account email).
 	// It counts toward both give-up rules.
 	authFailureRefreshRejected
+	// authFailureCookieRejected: a 401 with SESSION_COOKIE_INVALID and a 401/403 from credential recovery.
+	authFailureCookieRejected
 	// authFailureUnconfirmed: the check couldn't reach a verdict (a network error, a 5xx, or nothing new since
 	// the last check). It only lengthens the backoff: it neither spends the give-up budget nor starts the
 	// give-up window, because deleting cookies Google never rejected is worse than retrying.
@@ -71,11 +81,12 @@ const (
 // session: resetSession (on connect and disconnect) forgets everything and starts a new epoch, so that a check
 // that started before can't count toward the new session.
 type authFailureTracker struct {
-	lock         sync.Mutex
-	failures     int
-	rejections   int
-	unconfirmed  int
-	firstFailure time.Time
+	lock                 sync.Mutex
+	failures             int
+	rejections           int
+	unconfirmed          int
+	firstFailure         time.Time
+	firstCookieRejection time.Time
 	// verifyAccount is set when the session was connected with a config that had no account email. The long
 	// polling loop then confirms the session with the bounded auth recovery before it polls.
 	verifyAccount bool
@@ -98,7 +109,7 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 			t.firstFailure = now
 		}
 		t.failures++
-		if kind == authFailureRefreshRejected {
+		if kind == authFailureRefreshRejected || kind == authFailureCookieRejected {
 			t.rejections++
 		}
 		elapsed := now.Sub(t.firstFailure)
@@ -106,6 +117,14 @@ func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailur
 			(t.failures >= authGiveUpRejections && elapsed >= authGiveUpWindow)
 	}
 	backoff = authRetryBackoff[min(t.failures+t.unconfirmed, len(authRetryBackoff))-1]
+	if kind == authFailureCookieRejected {
+		if t.firstCookieRejection.IsZero() {
+			t.firstCookieRejection = now
+		}
+		remaining := cookieRejectionConfirmation - now.Sub(t.firstCookieRejection)
+		giveUp = giveUp || remaining <= 0
+		backoff = max(backoff, remaining)
+	}
 	return
 }
 
@@ -118,6 +137,7 @@ func (t *authFailureTracker) reset() bool {
 	t.rejections = 0
 	t.unconfirmed = 0
 	t.firstFailure = time.Time{}
+	t.firstCookieRejection = time.Time{}
 	return hadFailures
 }
 
@@ -131,6 +151,7 @@ func (t *authFailureTracker) resetSession(verifyAccount bool) {
 	t.rejections = 0
 	t.unconfirmed = 0
 	t.firstFailure = time.Time{}
+	t.firstCookieRejection = time.Time{}
 	t.verifyAccount = verifyAccount
 	t.epoch++
 }
@@ -166,6 +187,8 @@ func (t *authFailureTracker) snapshot() (failures, rejections int, firstFailure 
 type authRefreshResult struct {
 	// rejected is set when Google rejected the refreshed credentials themselves.
 	rejected bool
+	// httpRejected records a 401/403 from rotation or token refresh.
+	httpRejected bool
 	// fatal is set when the refresh showed that the pairing no longer exists, which no retry can fix.
 	fatal error
 	// err is any other error, e.g. a network or server error.
@@ -181,12 +204,77 @@ func (r authRefreshResult) ok() bool {
 
 // isAuthRejection reports whether err means Google didn't accept the request's credentials.
 func isAuthRejection(err error) bool {
-	if errors.Is(err, events.ErrInvalidCredentials) {
-		return true
-	}
+	return errors.Is(err, events.ErrInvalidCredentials) || isHTTPAuthRejection(err)
+}
+
+func isHTTPAuthRejection(err error) bool {
 	var httpErr events.HTTPError
-	if errors.As(err, &httpErr) {
+	if errors.As(err, &httpErr) && httpErr.Resp != nil {
 		return httpErr.Resp.StatusCode == http.StatusUnauthorized || httpErr.Resp.StatusCode == http.StatusForbidden
+	}
+	return false
+}
+
+const errorInfoType = "type.googleapis.com/google.rpc.ErrorInfo"
+const invalidSessionCookieReason = "SESSION_COOKIE_INVALID"
+
+func isSessionCookieInvalid(err error) bool {
+	var httpErr events.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.Resp == nil || httpErr.Resp.StatusCode != http.StatusUnauthorized {
+		return false
+	}
+	contentType, _, _ := mime.ParseMediaType(httpErr.Resp.Header.Get("Content-Type"))
+	if contentType == ContentTypeProtobuf {
+		var status statuspb.Status
+		if proto.Unmarshal(httpErr.Body, &status) != nil {
+			return false
+		}
+		for _, detail := range status.GetDetails() {
+			var info errdetails.ErrorInfo
+			if detail.GetTypeUrl() == errorInfoType && detail.UnmarshalTo(&info) == nil && info.GetReason() == invalidSessionCookieReason {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Google's protobuf JSON API encodes Status and ErrorInfo as positional arrays.
+	var status []json.RawMessage
+	if json.Unmarshal(httpErr.Body, &status) == nil && len(status) >= 3 {
+		var details [][]json.RawMessage
+		if json.Unmarshal(status[2], &details) != nil {
+			return false
+		}
+		return slices.ContainsFunc(details, func(detail []json.RawMessage) bool {
+			var typeURL string
+			if len(detail) < 2 || json.Unmarshal(detail[0], &typeURL) != nil || typeURL != errorInfoType {
+				return false
+			}
+			var fields []json.RawMessage
+			if json.Unmarshal(detail[1], &fields) == nil && len(fields) > 0 {
+				var reason string
+				return json.Unmarshal(fields[0], &reason) == nil && reason == invalidSessionCookieReason
+			}
+			var payload []byte
+			var info errdetails.ErrorInfo
+			return json.Unmarshal(detail[1], &payload) == nil && proto.Unmarshal(payload, &info) == nil && info.GetReason() == invalidSessionCookieReason
+		})
+	}
+	var response struct {
+		Error struct {
+			Details []struct {
+				Type   string `json:"@type"`
+				Reason string `json:"reason"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(httpErr.Body, &response) != nil {
+		return false
+	}
+	for _, detail := range response.Error.Details {
+		if detail.Type == errorInfoType && detail.Reason == invalidSessionCookieReason {
+			return true
+		}
 	}
 	return false
 }
@@ -223,11 +311,12 @@ func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefre
 	log := zerolog.Ctx(ctx)
 	if c.AuthData.IsGoogleAccount() && c.AuthData.HasCookies() {
 		if err := c.RotateCookies(ctx); err != nil {
-			// Only a hint: the tachyon refresh and the config probe below decide.
+			res.httpRejected = isHTTPAuthRejection(err)
 			log.Debug().Err(err).Msg("Failed to rotate Google cookies after an authentication error")
 		}
 	}
 	if err := c.refreshAuthTokenOpts(ctx, nil, true); err != nil {
+		res.httpRejected = res.httpRejected || isHTTPAuthRejection(err)
 		switch {
 		case errors.Is(err, events.ErrRequestedEntityNotFound):
 			res.fatal = err
@@ -260,8 +349,10 @@ func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefre
 
 // classifyAuthCheck says what a check after cause showed. accountCheck is set when cause is a config without
 // account email rather than a rejected request.
-func classifyAuthCheck(res authRefreshResult, accountCheck bool) authFailureKind {
+func classifyAuthCheck(res authRefreshResult, accountCheck, invalidSessionCookie bool) authFailureKind {
 	switch {
+	case invalidSessionCookie && res.httpRejected && !res.cached:
+		return authFailureCookieRejected
 	case res.rejected && !res.cached:
 		return authFailureRefreshRejected
 	case res.err != nil && !res.rejected:
@@ -300,7 +391,7 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 		log.Info().Msg("Config has the account email again, polling")
 		return true
 	}
-	kind := classifyAuthCheck(res, accountCheck)
+	kind := classifyAuthCheck(res, accountCheck, c.AuthData.IsGoogleAccount() && isSessionCookieInvalid(cause))
 	giveUp, backoff, stale := c.authFailures.record(epoch, time.Now(), kind)
 	if stale {
 		log.Debug().Msg("Session was reset while refreshing credentials")

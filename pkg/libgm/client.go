@@ -79,6 +79,31 @@ func (ad *AuthData) CopyForRepair() *AuthData {
 	return newAD
 }
 
+// CopyForReauth stages replacement cookies while keeping the existing pairing and its keys.
+// The fields shared with the old session are immutable once paired.
+func (ad *AuthData) CopyForReauth(cookies map[string]string) *AuthData {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	if ad.TachyonAuthToken == nil || ad.PairingID == uuid.Nil || ad.Mobile == nil || ad.Browser == nil {
+		return nil
+	}
+	return &AuthData{
+		RequestCrypto:    ad.RequestCrypto,
+		RefreshKey:       ad.RefreshKey,
+		Browser:          ad.Browser,
+		Mobile:           ad.Mobile,
+		TachyonAuthToken: ad.TachyonAuthToken,
+		TachyonExpiry:    ad.TachyonExpiry,
+		TachyonTTL:       ad.TachyonTTL,
+		WebEncryptionKey: ad.WebEncryptionKey,
+		SessionID:        ad.SessionID,
+		DestRegID:        ad.DestRegID,
+		DestPhoneID:      ad.DestPhoneID,
+		PairingID:        ad.PairingID,
+		Cookies:          maps.Clone(cookies),
+	}
+}
+
 func (ad *AuthData) ClearPairing() {
 	ad.lock.Lock()
 	defer ad.lock.Unlock()
@@ -96,7 +121,7 @@ func (ad *AuthData) ClearPairing() {
 func (ad *AuthData) HasPairing() bool {
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
-	return ad.TachyonAuthToken != nil && ad.PairingID != uuid.Nil && ad.Mobile != nil
+	return ad.TachyonAuthToken != nil && ad.PairingID != uuid.Nil && ad.Mobile != nil && ad.Browser != nil
 }
 
 // tachyonToken returns the current tachyon auth token.
@@ -174,8 +199,6 @@ func (ad *AuthData) updateCookiesFromResponseLocked(resp *http.Response) (change
 func (ad *AuthData) HasCookies() bool {
 	if ad == nil {
 		return false
-	} else if !ad.IsGoogleAccount() {
-		return true
 	}
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
@@ -509,7 +532,7 @@ func (c *Client) IsLoggedIn() bool {
 		return false
 	}
 	browser, _ := c.AuthData.devices()
-	return browser != nil && c.AuthData.HasCookies()
+	return browser != nil && (!c.AuthData.IsGoogleAccount() || c.AuthData.HasCookies())
 }
 
 func (c *Client) Reconnect(ctx context.Context) error {
@@ -681,6 +704,11 @@ func isFatalRefreshError(err error) bool {
 
 func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
 	return c.refreshAuthTokenOpts(c.Logger.WithContext(context.TODO()), pushKeyOverride, false)
+}
+
+// RefreshAuthToken forces a token refresh to verify replacement Google account cookies.
+func (c *Client) RefreshAuthToken(ctx context.Context) error {
+	return c.refreshAuthTokenOpts(ctx, nil, true)
 }
 
 // refreshAuthTokenOpts refreshes the tachyon token if it expires soon, if push keys are given, or if force is set.

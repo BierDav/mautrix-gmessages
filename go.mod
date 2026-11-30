@@ -13,6 +13,7 @@ require (
 	go.mau.fi/util v0.11.2-0.20261123232031-42f343a1bef8
 	golang.org/x/crypto v0.59.0
 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261019180522-ce908d29299b
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
 	maunium.net/go/mautrix v0.33.1-0.20261124203058-ef9b6a2833c4

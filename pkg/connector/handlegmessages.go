@@ -55,6 +55,11 @@ import (
 
 func (gc *GMClient) handleGMEvent(rawEvt any) {
 	// Note: this is called synchronously and must not block on any requests to Google Messages.
+	gc.eventLock.RLock()
+	defer gc.eventLock.RUnlock()
+	if gc.replaced.Load() {
+		return
+	}
 
 	log := gc.UserLogin.Log.With().
 		Str("action", "handle gmessages event").
@@ -206,9 +211,14 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 					Str("conversation_id", evt.GetConversationID()).
 					Str("message_id", evt.GetMessageID()).
 					Msg("Message queue is full, messages may be out of order")
-				go func() {
-					gc.messageQueue <- evt
-				}()
+				if worker := gc.messageQueueWorker.Load(); worker != nil {
+					go func() {
+						select {
+						case gc.messageQueue <- evt:
+						case <-worker.Done():
+						}
+					}()
+				}
 			}
 		}
 	case *gmproto.TypingData:
@@ -270,11 +280,15 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 	}
 }
 
-func (gc *GMClient) handleMessageQueue(ctx context.Context) {
+func (gc *GMClient) startMessageQueue(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
-	if prevCancel := gc.stopMessageQueue.Swap(&cancel); prevCancel != nil {
-		(*prevCancel)()
+	if previous := gc.messageQueueWorker.Swap(&messageQueueWorker{Context: ctx, cancel: cancel}); previous != nil {
+		previous.cancel()
 	}
+	go gc.handleMessageQueue(ctx, cancel)
+}
+
+func (gc *GMClient) handleMessageQueue(ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
 
 	for {
@@ -282,6 +296,9 @@ func (gc *GMClient) handleMessageQueue(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case msg := <-gc.messageQueue:
+			if ctx.Err() != nil {
+				return
+			}
 			gc.Main.br.QueueRemoteEvent(gc.UserLogin, &MessageEvent{
 				WrappedMessage: msg,
 				g:              gc,
@@ -525,6 +542,14 @@ func isWorkspaceEmail(email string) bool {
 }
 
 func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeState, deletePairing, deleteCookies bool) {
+	gc.sessionLock.Lock()
+	defer gc.sessionLock.Unlock()
+	if gc.replaced.Load() || gc.Meta.Session == nil {
+		return
+	}
+	if gc.Meta.Session.IsGoogleAccount() && deleteCookies && (state.Error == GMLoggedOut401 || state.Error == GMLoggedOutInvalidCreds) {
+		state.Error = GMNotLoggedInCanReauth
+	}
 	// Disconnect first, so that a request still in flight can't bring back the credentials dropped below.
 	gc.Disconnect()
 	if deletePairing && deleteCookies {

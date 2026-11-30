@@ -98,17 +98,6 @@ func (s *sessionSaver) running() bool {
 	return !s.stopped
 }
 
-// startAfter runs connect and starts the saver if it succeeded. It's for paths that connect the libgm client
-// without GMClient.Connect, such as logging in again over a session that was invalidated (which stopped the
-// saver): without it, the credentials would never be saved again until the bridge restarts.
-func (s *sessionSaver) startAfter(connect func() error) error {
-	if err := connect(); err != nil {
-		return err
-	}
-	s.start()
-	return nil
-}
-
 // scheduleSessionSave saves the login (which holds the session's cookies and tokens) shortly.
 func (gc *GMClient) scheduleSessionSave(reason string) {
 	gc.sessionSave.schedule(gc.Main.br.BackgroundCtx, reason, gc.saveSession)
