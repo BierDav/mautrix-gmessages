@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -533,6 +534,63 @@ func dmDedupKey(phoneNumber, simID string, splitBySIM bool) string {
 	return phoneNumber + "|sim:" + simID
 }
 
+// splitDMDedupKey splits a DM dedup key into the number and the SIM (empty without one).
+func splitDMDedupKey(key string) (phoneNumber, simID string) {
+	phoneNumber, simID, _ = strings.Cut(key, "|sim:")
+	return
+}
+
+type splitDMDedupDecision int
+
+const (
+	// splitDMDedupDefault: dedup like without split_dms_by_sim.
+	splitDMDedupDefault splitDMDedupDecision = iota
+	// splitDMDedupKeepRows: the conversation moved to a SIM on which another conversation with the
+	// same number already has the key. Both keep their rows (and rooms).
+	splitDMDedupKeepRows
+	// splitDMDedupNoRow: a new conversation's key belongs to a conversation that has moved to
+	// another SIM since. The new one is synced without a row, and the other one isn't re-IDed.
+	splitDMDedupNoRow
+)
+
+// decideSplitDMDedup handles SIM changes with split_dms_by_sim, where the dedup key contains the
+// SIM: a conversation moving to another SIM must never merge two rooms, so it is never treated as
+// a conversation ID change. key is the conversation's current key, byPhone the row with that key,
+// byID the conversation's own row, and currentSIM returns the current SIM of a row's conversation,
+// if known.
+func decideSplitDMDedup(key string, byPhone, byID *gmdb.DirectConversation, currentSIM func(networkid.PortalID) (string, bool)) splitDMDedupDecision {
+	number, _ := splitDMDedupKey(key)
+	switch {
+	case byPhone == nil || byID == byPhone:
+		return splitDMDedupDefault
+	case byID != nil:
+		if idNumber, _ := splitDMDedupKey(byID.PhoneNumber); idNumber == number {
+			// Same number, other SIM: the conversation keeps its row under its earlier SIM
+			return splitDMDedupKeepRows
+		}
+		return splitDMDedupDefault
+	default:
+		_, keySIM := splitDMDedupKey(byPhone.PhoneNumber)
+		if ownerSIM, ok := currentSIM(byPhone.PortalID); ok && keySIM != "" && ownerSIM != keySIM {
+			return splitDMDedupNoRow
+		}
+		return splitDMDedupDefault
+	}
+}
+
+// dmConversationSIM returns the current SIM of a DM row's conversation, if its info is cached.
+func (gc *GMClient) dmConversationSIM(portalID networkid.PortalID) (string, bool) {
+	convID, err := gc.ParsePortalID(portalID)
+	if err != nil {
+		return "", false
+	}
+	conv, ok := gc.chatInfoCache.Get(convID)
+	if !ok || conv.GetDefaultOutgoingID() == "" {
+		return "", false
+	}
+	return conv.GetDefaultOutgoingID(), true
+}
+
 func (gc *GMClient) deduplicateDM(ctx context.Context, evt *gmproto.Conversation) error {
 	phoneNumber := dmDedupKey(getOtherUserPhone(evt), evt.GetDefaultOutgoingID(), gc.Main.Config.SplitDMsBySIM)
 	if phoneNumber == "" {
@@ -582,6 +640,27 @@ func (gc *GMClient) deduplicateDM(ctx context.Context, evt *gmproto.Conversation
 	}
 	byPhone := gc.dmsByPhone[phoneNumber]
 	byID := gc.dmsByConv[portalID]
+	if gc.Main.Config.SplitDMsBySIM {
+		switch decideSplitDMDedup(phoneNumber, byPhone, byID, gc.dmConversationSIM) {
+		case splitDMDedupKeepRows:
+			log.Debug().
+				Str("own_key", byID.PhoneNumber).
+				Str("other_portal_id", string(byPhone.PortalID)).
+				Msg("DM conversation moved to a SIM another conversation with the number is on, keeping both")
+			if lastMessageTS.After(byID.LastMessageTS.Time) {
+				byID.LastMessageTS = lastMessageTS
+				if err := gc.Main.DB.DirectConversation.UpdateLastMessage(ctx, byID); err != nil {
+					return fmt.Errorf("failed to update last message time for DM conversation: %w", err)
+				}
+			}
+			return nil
+		case splitDMDedupNoRow:
+			log.Debug().
+				Str("other_portal_id", string(byPhone.PortalID)).
+				Msg("DM key belongs to a conversation that moved to another SIM, not merging")
+			return nil
+		}
+	}
 	if byPhone == nil && byID == nil {
 		log.Debug().Msg("Storing new DM conversation")
 		// Conversation not yet stored in DM mapping and no conflicts, store it
