@@ -78,9 +78,9 @@ func init() {
 		GMUnpaired403:               "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMLoggedOutNoEmailInConfig:  "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMNotDefaultSMSApp:          "Google Messages isn't set as the default SMS app. Please set the default SMS app on your Android phone to Google Messages to continue using SMS/RCS.",
-		GMBrowserInactive:           "Google Messages opened in another browser",
-		GMBrowserInactiveTimeout:    "Google Messages disconnected due to timeout",
-		GMBrowserInactiveInactivity: "Google Messages disconnected due to inactivity",
+		GMBrowserInactive:           "Google Messages opened in another browser. Send `set-active` to the bridge bot to reconnect",
+		GMBrowserInactiveTimeout:    "Google Messages disconnected due to timeout. Send `set-active` to the bridge bot to reconnect",
+		GMBrowserInactiveInactivity: "Google Messages disconnected due to inactivity. Send `set-active` to the bridge bot to reconnect",
 		GMPhoneNotResponding:        PhoneNotRespondingMessage,
 		GMSwitchedToGoogleLogin:     "You switched to Google account pairing, please log in to continue using SMS/RCS",
 		GMPairedPhoneGone:           "Google Messages on your phone was reset or moved to another phone, please re-link the connection to continue using SMS/RCS",
@@ -128,7 +128,7 @@ func (gc *GMClient) FillBridgeState(state status.BridgeState) status.BridgeState
 			state.Info["go_error"] = gc.longPollingError.Error()
 		}
 		if gc.browserInactiveType != "" {
-			if gc.Main.Config.AggressiveReconnect {
+			if gc.Main.Config.AggressiveReconnect || (gc.Main.Config.AutoReactivate && !gc.reactivate.hasGivenUp()) {
 				state.StateEvent = status.StateTransientDisconnect
 			} else {
 				state.StateEvent = status.StateBadCredentials

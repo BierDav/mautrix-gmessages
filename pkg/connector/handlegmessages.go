@@ -404,7 +404,9 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 		return
 	}
 	if becameInactive {
-		if gc.Main.Config.AggressiveReconnect {
+		if gc.Main.Config.AutoReactivate {
+			gc.scheduleReactivate()
+		} else if gc.Main.Config.AggressiveReconnect {
 			go gc.aggressiveSetActive()
 		} /* else {
 			go gc.sendMarkdownBridgeAlert(ctx, true, "Google Messages was opened in another browser. Use `set-active` to reconnect the bridge.")

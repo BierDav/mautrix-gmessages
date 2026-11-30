@@ -54,3 +54,19 @@ paths = [
 ]
 tests = ["pkg/libgm/cookies_test.go"]
 upstream = "none"
+
+[[patch]]
+id = "reactivation"
+summary = "set-active command and network.auto_reactivate (default true): take the web session back after Messages was opened elsewhere, with doubling backoff and a stop after 8 takeovers in a row so two bridges can't ping-pong"
+paths = [
+  "pkg/connector/reactivate.go",
+  "pkg/connector/reactivate_test.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/config.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/example-config.yaml",
+  "pkg/connector/handlegmessages.go",
+]
+tests = ["pkg/connector/reactivate_test.go"]
+upstream = "none"
