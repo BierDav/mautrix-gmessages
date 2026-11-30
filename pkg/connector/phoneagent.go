@@ -342,6 +342,9 @@ func (gc *GMClient) resyncMissedSMS(ctx context.Context, evt *phoneagent.SMSEven
 				Msg("Failed to fetch conversation of missed SMS")
 			continue
 		}
+		if gc.replaced.Load() {
+			return
+		}
 		gc.chatInfoCache.Set(fresh.GetConversationID(), fresh)
 		portal, err := gc.Main.br.GetExistingPortalByKey(ctx, gc.portalKeyForConv(fresh))
 		if err != nil {

@@ -3,7 +3,9 @@ package libgm
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -15,7 +17,10 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exhttp"
 	"go.mau.fi/util/pblite"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -81,6 +86,32 @@ func TestAuthFailureTrackerNeedsRepeatedRejections(t *testing.T) {
 	tr.record(0, start, authFailureRefreshRejected)
 	if giveUp, _, _ := tr.record(0, start.Add(authGiveUpRejectedWindow+time.Minute), authFailureRefreshRejected); giveUp {
 		t.Fatal("gave up after only two rejections")
+	}
+}
+
+func TestAuthFailureTrackerConfirmsCookieRejection(t *testing.T) {
+	var tr authFailureTracker
+	start := time.Now()
+	if giveUp, backoff, _ := tr.record(0, start, authFailureCookieRejected); giveUp || backoff != cookieRejectionConfirmation {
+		t.Fatalf("first rejection gave up = %t, backoff = %s", giveUp, backoff)
+	}
+	if giveUp, _, _ := tr.record(0, start.Add(time.Second), authFailureCookieRejected); giveUp {
+		t.Fatal("gave up before the confirmation interval")
+	}
+	now := start.Add(cookieRejectionConfirmation)
+	if giveUp, _, _ := tr.record(0, now, authFailureRefreshRejected); giveUp {
+		t.Fatal("an ambiguous refresh rejection confirmed the cookie rejection")
+	}
+	if giveUp, _, _ := tr.record(0, now, authFailureCookieRejected); !giveUp {
+		t.Fatal("didn't give up after a confirmed cookie rejection")
+	}
+	tr.reset()
+	if giveUp, _, _ := tr.record(0, now, authFailureCookieRejected); giveUp {
+		t.Fatal("a cookie rejection survived successful authentication")
+	}
+	tr.resetSession(false)
+	if giveUp, _, _ := tr.record(1, now.Add(time.Minute), authFailureCookieRejected); giveUp {
+		t.Fatal("a cookie rejection survived replacing the session")
 	}
 }
 
@@ -188,6 +219,48 @@ func respondProto(t *testing.T, req *http.Request, msg proto.Message) *http.Resp
 
 // invalidCredentialsBody is the pblite ErrorResponse Google sends with a 401.
 var invalidCredentialsBody = []byte(`[16,"Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project."]`)
+
+var invalidSessionCookieBody = []byte(`[16,"Request had invalid authentication credentials.",[["type.googleapis.com/google.rpc.ErrorInfo",["SESSION_COOKIE_INVALID","googleapis.com",null]]]]`)
+
+func TestIsSessionCookieInvalid(t *testing.T) {
+	info, err := anypb.New(&errdetails.ErrorInfo{Reason: "SESSION_COOKIE_INVALID", Domain: "googleapis.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err := proto.Marshal(&statuspb.Status{Code: 16, Details: []*anypb.Any{info}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(info.GetValue())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, contentType string
+		status            int
+		body              []byte
+		want              bool
+	}{
+		{"positional", ContentTypePBLite, 401, invalidSessionCookieBody, true},
+		{"binary detail", ContentTypePBLite, 401, fmt.Appendf(nil, `[16,"",[["type.googleapis.com/google.rpc.ErrorInfo",%s]]]`, encoded), true},
+		{"protobuf", ContentTypeProtobuf, 401, binary, true},
+		{"json", "application/json", 401, []byte(`{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SESSION_COOKIE_INVALID"}]}}`), true},
+		{"other status", ContentTypePBLite, 403, invalidSessionCookieBody, false},
+		{"missing reason", ContentTypePBLite, 401, invalidCredentialsBody, false},
+		{"substring", ContentTypePBLite, 401, []byte(`[16,"SESSION_COOKIE_INVALID"]`), false},
+		{"other detail type", ContentTypePBLite, 401, []byte(`[16,"",[["type.googleapis.com/example.Other",["SESSION_COOKIE_INVALID"]]]]`), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := respond(nil, tc.status, tc.contentType, tc.body)
+			httpErr := events.HTTPError{Resp: resp, Body: tc.body}
+			wrapped := fmt.Errorf("refresh failed: %w", events.RequestError{HTTP: &httpErr, Data: events.ErrInvalidCredentials.Data})
+			if got := isSessionCookieInvalid(wrapped); got != tc.want {
+				t.Errorf("isSessionCookieInvalid = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
 
 func respondUnauthorized(req *http.Request) *http.Response {
 	return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidCredentialsBody)
@@ -416,6 +489,87 @@ func TestLongPollGivesUpAfterRepeatedRejections(t *testing.T) {
 	var httpErr events.HTTPError
 	if !errors.As(evt.Error, &httpErr) || httpErr.Action != "polling" || httpErr.Resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("fatal error %v isn't the polling 401", evt.Error)
+	}
+}
+
+func TestLongPollGivesUpAfterConfirmedCookieRejection(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, time.Hour)
+	oldWindow := cookieRejectionConfirmation
+	cookieRejectionConfirmation = 20 * time.Millisecond
+	t.Cleanup(func() { cookieRejectionConfirmation = oldWindow })
+
+	for _, rejectedEndpoint := range []string{util.RotateCookiesURL, util.RegisterRefreshURL} {
+		t.Run(rejectedEndpoint, func(t *testing.T) {
+			fake := newFakeGoogle(t)
+			fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+				return respond(req, http.StatusUnauthorized, ContentTypePBLite, invalidSessionCookieBody)
+			})
+			fake.handle(util.RegisterRefreshURL, refreshOK(t, "new-token"))
+			fake.handle(util.ConfigURL, configWithEmail(t, "user@example.com"))
+			fake.handle(rejectedEndpoint, func(req *http.Request, n int) *http.Response {
+				return respond(req, http.StatusForbidden, "text/plain", nil)
+			})
+			cli, rec := newTestGoogleClient(t, fake)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			start := time.Now()
+			cli.doLongPoll(ctx, true, false, nil)
+			if time.Since(start) < cookieRejectionConfirmation {
+				t.Fatal("long polling stopped before confirmation")
+			}
+			if got := fake.count(rejectedEndpoint); got != 2 {
+				t.Errorf("tried credential recovery %d times, want 2", got)
+			}
+			last := rec.snapshot()
+			fatal, ok := last[len(last)-1].(*events.ListenFatalError)
+			if !ok || !errors.Is(fatal.Error, ErrAuthRecoveryExhausted) {
+				t.Fatalf("last event %v doesn't report exhausted auth recovery", last[len(last)-1])
+			}
+		})
+	}
+}
+
+func TestClassifyCookieRejectionKeepsAmbiguousFailuresOnSlowPath(t *testing.T) {
+	if got := classifyAuthCheck(authRefreshResult{httpRejected: true, cached: true}, false, true); got == authFailureCookieRejected {
+		t.Fatal("a cached rotation result confirmed the cookie rejection")
+	}
+	if got := classifyAuthCheck(authRefreshResult{err: errors.New("network error")}, false, true); got != authFailureUnconfirmed {
+		t.Errorf("a network error was classified as %v", got)
+	}
+	if got := classifyAuthCheck(authRefreshResult{httpRejected: true, rejected: true}, false, false); got != authFailureRefreshRejected {
+		t.Errorf("a generic rejection was classified as %v", got)
+	}
+}
+
+func TestQRLoginUsesCookieFreeLongPolling(t *testing.T) {
+	fake := newFakeGoogle(t)
+	fake.handle(util.ReceiveMessagesURL, func(req *http.Request, n int) *http.Response {
+		return respondOpenStream(req)
+	})
+	ad := NewAuthData()
+	ad.Browser = &gmproto.Device{SourceID: "qr-browser"}
+	ad.TachyonAuthToken = []byte("qr-token")
+	ad.TachyonExpiry = time.Now().Add(24 * time.Hour)
+	cli := NewClient(ad, nil, zerolog.Nop(), exhttp.ClientSettings{})
+	cli.lphttp = &http.Client{Transport: fake}
+	rec := newEventRecorder()
+	cli.SetEventHandler(rec.handle)
+	if !cli.IsLoggedIn() || ad.HasCookies() {
+		t.Fatal("QR pairing must be logged in without cookies")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		cli.doLongPoll(ctx, true, false, nil)
+		close(done)
+	}()
+	rec.waitFor(t, "ListenRecovered", isEvent[*events.ListenRecovered])
+	cli.closeLongPolling()
+	cancel()
+	<-done
+	if fake.count(util.ReceiveMessagesURL) != 1 || fake.count(util.ReceiveMessagesURLGoogle) != 0 {
+		t.Fatal("QR pairing used the wrong long-poll URL")
 	}
 }
 

@@ -50,6 +50,11 @@ type conversationMeta struct {
 	queuedMessageGen  uint64
 }
 
+type messageQueueWorker struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
 type GMClient struct {
 	Main      *GMConnector
 	UserLogin *bridgev2.UserLogin
@@ -83,6 +88,9 @@ type GMClient struct {
 	avatarFetchTimedOutAt  atomic.Int64
 	sessionSave            sessionSaver
 	reactivate             reactivator
+	sessionLock            sync.Mutex
+	eventLock              sync.RWMutex
+	replaced               atomic.Bool
 
 	// portalSIMLock guards the SIM fields of portal metadata (see portalSIMState).
 	portalSIMLock sync.Mutex
@@ -108,8 +116,8 @@ type GMClient struct {
 	pendingSends     map[networkid.TransactionID]pendingSend
 	pendingSendsLock sync.Mutex
 
-	messageQueue     chan *libgm.WrappedMessage
-	stopMessageQueue atomic.Pointer[context.CancelFunc]
+	messageQueue       chan *libgm.WrappedMessage
+	messageQueueWorker atomic.Pointer[messageQueueWorker]
 
 	contactsFetchLock  sync.Mutex
 	contactsLock       sync.RWMutex
@@ -127,10 +135,19 @@ func (gc *GMClient) SuppressOutgoingTimeouts() bool {
 }
 
 func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
+	gcli, err := gc.newGMClient(ctx, login, login.Metadata.(*UserLoginMetadata))
+	if err != nil {
+		return err
+	}
+	login.Client = gcli
+	return nil
+}
+
+func (gc *GMConnector) newGMClient(ctx context.Context, login *bridgev2.UserLogin, meta *UserLoginMetadata) (*GMClient, error) {
 	gcli := &GMClient{
 		Main:      gc,
 		UserLogin: login,
-		Meta:      login.Metadata.(*UserLoginMetadata),
+		Meta:      meta,
 
 		longPollingError:    errors.New("not connected"),
 		PhoneResponding:     true,
@@ -147,14 +164,14 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 	}
 	convs, err := gc.DB.DirectConversation.GetAll(ctx, login.ID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	emptyIDPortal := gcli.MakePortalID("")
 	for _, conv := range convs {
 		if conv.PortalID == emptyIDPortal {
 			err = gc.DB.DirectConversation.Delete(ctx, conv)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		}
@@ -162,14 +179,18 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 		gcli.dmsByConv[conv.PortalID] = conv
 	}
 	gcli.NewClient()
-	login.Client = gcli
-	return nil
+	return gcli, nil
 }
 
 func (gc *GMClient) Connect(ctx context.Context) {
+	gc.sessionLock.Lock()
+	defer gc.sessionLock.Unlock()
+	if gc.replaced.Load() {
+		return
+	}
 	gc.sessionSave.start()
 	gc.resetPushStream()
-	go gc.handleMessageQueue(ctx)
+	gc.startMessageQueue(ctx)
 	if gc.Client == nil {
 		gc.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateBadCredentials,
@@ -261,6 +282,9 @@ func (gc *GMClient) Disconnect() {
 	gc.stopSessionSave()
 	gc.reactivate.stop()
 	gc.stopSIMRefresh()
+	if worker := gc.messageQueueWorker.Swap(nil); worker != nil {
+		worker.cancel()
+	}
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
 	gc.batteryLow = false
@@ -273,6 +297,11 @@ func (gc *GMClient) Disconnect() {
 }
 
 func (gc *GMClient) ResetClient() {
+	gc.sessionLock.Lock()
+	defer gc.sessionLock.Unlock()
+	if gc.replaced.Load() {
+		return
+	}
 	gc.Disconnect()
 	if cli := gc.Client; cli != nil {
 		cli.SetEventHandler(nil)
@@ -302,6 +331,11 @@ func (gc *GMClient) IsLoggedIn() bool {
 }
 
 func (gc *GMClient) LogoutRemote(ctx context.Context) {
+	gc.sessionLock.Lock()
+	defer gc.sessionLock.Unlock()
+	if gc.replaced.Load() {
+		return
+	}
 	if cli := gc.Client; cli != nil {
 		err := cli.Unpair(ctx)
 		if err != nil {

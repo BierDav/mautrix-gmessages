@@ -22,8 +22,10 @@ ignore = [
 
 [[patch]]
 id = "auth-recovery"
-summary = "A 401 on long polling or a request is retried after refreshing the credentials (cookie rotation, tachyon token, config probe); the session is declared logged out only after the refresh is rejected repeatedly over a bounded window"
+summary = "Retry rejected credentials after cookie rotation, token refresh and a config probe. Confirm SESSION_COOKIE_INVALID with two rejected recovery attempts at least 25 seconds apart, and keep the longer retry window for ambiguous failures."
 paths = [
+  "go.mod",
+  "go.sum",
   "pkg/libgm/authrecovery.go",
   "pkg/libgm/authrecovery_test.go",
   "pkg/libgm/cookies.go",
@@ -52,7 +54,27 @@ paths = [
   "pkg/connector/handlegmessages.go",
   "pkg/connector/login.go",
 ]
-tests = ["pkg/libgm/cookies_test.go"]
+tests = ["pkg/libgm/cookies_test.go", "pkg/connector/sessionsave_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "relogin"
+summary = "Expose QR pairing and replace the auth session in place for QR and Google account re-login, preserving the login and portal IDs and checking previously paired phone IDs."
+paths = [
+  "pkg/connector/login.go",
+  "pkg/connector/login_test.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/dbmeta.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/l10n.go",
+  "pkg/connector/phoneagent.go",
+  "pkg/connector/sessionsave.go",
+  "pkg/connector/sessionsave_test.go",
+  "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/client.go",
+]
+tests = ["pkg/connector/login_test.go", "pkg/libgm/authrecovery_test.go"]
 upstream = "none"
 
 [[patch]]
