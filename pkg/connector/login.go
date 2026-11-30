@@ -350,6 +350,10 @@ func (gl *GoogleLoginProcess) submitWithAuthData(ctx context.Context, ad *libgm.
 		gl.Main.br.GetHTTPClientSettings(),
 	)
 	gl.Client.SetEventHandler(func(evt any) {
+		if _, ok := evt.(*events.CookiesUpdated); ok {
+			// Saved with the login once pairing completes.
+			return
+		}
 		gl.Client.Logger.Warn().Type("event_type", evt).Msg("Unexpected pre-pairing event")
 	})
 	err := gl.Client.FetchConfig(ctx)

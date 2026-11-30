@@ -44,7 +44,11 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 	return nil
 }
 
-// updateCookiesFromResponse merges the response's Set-Cookie headers into the auth data.
+// updateCookiesFromResponse merges the response's Set-Cookie headers into the auth data and, if a cookie
+// changed, sends a CookiesUpdated event so that the new cookies are persisted.
 func (c *Client) updateCookiesFromResponse(resp *http.Response) {
-	c.AuthData.UpdateCookiesFromResponse(resp)
+	if changed := c.AuthData.UpdateCookiesFromResponse(resp); len(changed) > 0 {
+		c.Logger.Debug().Strs("cookie_names", changed).Msg("Google updated session cookies")
+		c.triggerEvent(&events.CookiesUpdated{Names: changed})
+	}
 }
