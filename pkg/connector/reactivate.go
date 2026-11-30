@@ -263,8 +263,16 @@ func fnSetActive(ce *commands.Event) {
 	gc.reactivate.reset()
 	ctx := ce.Log.WithContext(ce.Ctx)
 	if !gc.Client.IsConnected() {
+		if !gc.IsLoggedIn() {
+			ce.Reply("You're not logged in to Google Messages, log in again to reconnect")
+			return
+		}
 		// Reconnecting sets the session active once the connection is up.
-		if err := gc.Client.Reconnect(context.WithoutCancel(ctx)); err != nil {
+		if !gc.sessionSave.running() {
+			// The bridge disconnected the client, so connect it like at startup, which also resumes saving
+			// the credentials.
+			gc.Connect(context.WithoutCancel(ctx))
+		} else if err := gc.Client.Reconnect(context.WithoutCancel(ctx)); err != nil {
 			ce.Reply("Failed to reconnect: %v", err)
 			return
 		}
