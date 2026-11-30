@@ -310,11 +310,16 @@ func (dp *dittoPinger) recoveryLoop(reset *resetter) {
 			return
 		case <-dp.stop:
 			return
+		case <-dp.ctx.Done():
+			return
 		}
 		// The connection may have been torn down while waiting, in which case recovering it
-		// would resurrect a client the bridge has already disconnected.
+		// would resurrect a client the bridge has already disconnected. Reconnect checks that
+		// too (under the lock Disconnect holds), as the connection can still end after this.
 		select {
 		case <-dp.stop:
+			return
+		case <-dp.ctx.Done():
 			return
 		default:
 		}
@@ -384,6 +389,8 @@ func (dp *dittoPinger) Loop() {
 				dp.Ping(pingID, defaultPingTimeout, newResetter())
 			}
 		case <-dp.stop:
+			return
+		case <-dp.ctx.Done():
 			return
 		}
 		if dp.client.shouldDoDataReceiveCheck() {
@@ -462,9 +469,16 @@ type pollListener struct {
 	gen uint64
 }
 
-// newListener registers a long polling loop, which stops any earlier one. Disconnect stops it even if the
-// loop hasn't started running yet.
+// newListener registers a long polling loop for the current session generation, which stops any earlier
+// one. Disconnect stops it even if the loop hasn't started running yet.
 func (c *Client) newListener() pollListener {
+	c.connLock.Lock()
+	defer c.connLock.Unlock()
+	return c.newListenerLocked()
+}
+
+// newListenerLocked is newListener with connLock held, after the caller checked the session generation.
+func (c *Client) newListenerLocked() pollListener {
 	return pollListener{id: c.listenID.Add(1), gen: c.sessionGen.Load()}
 }
 
@@ -481,7 +495,9 @@ func (c *Client) waitRetry(ctx context.Context, listenID int64, d time.Duration)
 	}
 }
 
-func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn, background bool, onFirstConnect func()) bool {
+// doLongPoll runs the long polling loop of listener. onFirstConnect, if set, is started once the first
+// connection is open, with the loop's context (bound to the listener's session generation).
+func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn, background bool, onFirstConnect func(ctx context.Context)) bool {
 	listenID := listener.id
 	listenReqID := uuid.NewString()
 	// Requests of a loop that outlived its session aren't sent.
@@ -652,7 +668,7 @@ func (c *Client) doLongPoll(ctx context.Context, listener pollListener, loggedIn
 			go c.requestUpdatesAfterGap(&log, "long polling was disconnected")
 		}
 		if onFirstConnect != nil {
-			go onFirstConnect()
+			go onFirstConnect(ctx)
 			onFirstConnect = nil
 		}
 		// A 200 response is only proof that the credentials work once it turned out to be a long polling

@@ -22,7 +22,7 @@ ignore = [
 
 [[patch]]
 id = "auth-recovery"
-summary = "Retry rejected credentials after cookie rotation, token refresh and a config probe. Confirm SESSION_COOKIE_INVALID when the recovery of two checks at least 25 seconds apart is rejected conclusively (token refresh or config probe 401/403) for the cookies the rejected request carried and the session still has, and keep the longer retry window for ambiguous failures. Long polling, its retries, post-connect requests and recoveries are bound to the session they started in."
+summary = "Retry rejected credentials after cookie rotation, token refresh and a config probe. Confirm SESSION_COOKIE_INVALID when the recovery of two checks at least 25 seconds apart is rejected conclusively (token refresh or config probe 401/403) for the cookies the rejected request carried and the session still has, and keep the longer retry window for ambiguous failures. The give-up counters are about one cookie version and start over when the cookies change. Long polling, its retries, post-connect requests and recoveries are bound to the session they started in, and Reconnect only replaces the connection of a connected client in the caller's session."
 paths = [
   "go.mod",
   "go.sum",

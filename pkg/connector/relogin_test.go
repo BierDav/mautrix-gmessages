@@ -261,3 +261,60 @@ func TestFullRowSaveAfterSwapKeepsNewSession(t *testing.T) {
 	}, time.Second, 5*time.Millisecond, "the new client didn't save the login again")
 	require.Equal(t, []byte("qr-token"), f.savedMetadata().Session.TachyonAuthToken)
 }
+
+// Third review, finding 2: cookies that a response still in flight installs while the invalidation
+// disconnects (the session saver flushes before libgm's session ends) aren't dropped: the cookie version is
+// compared once libgm can't change the cookies any more.
+func TestCookieInvalidationKeepsCookiesRotatedWhileDisconnecting(t *testing.T) {
+	f := newReloginFixture(t)
+	session := googleSession("old-cookie")
+	_, err := f.old.replaceLoginSession(f.ctx, session, false, "", "", true)
+	require.NoError(t, err)
+	next := f.login.Client.(*GMClient)
+	rejected := session.CookiesVersion()
+	// A save is pending, so disconnecting flushes it first. Holding the login's row lock keeps it there.
+	next.scheduleSessionSave("test")
+	rowLock := f.connector.loginLock(f.login.ID)
+	rowLock.Lock()
+	exhausted := errors.Join(libgm.ErrAuthRecoveryExhausted, &libgm.CookiesRejectedError{Version: rejected})
+	require.True(t, next.invalidateSessionIfCredentialError(f.ctx, exhausted))
+	require.Eventually(t, func() bool {
+		if next.sessionSave.lock.TryLock() {
+			next.sessionSave.lock.Unlock()
+			return false
+		}
+		return true
+	}, time.Second, time.Millisecond, "the invalidation didn't flush the pending save")
+	// A response still in flight installs working cookies before libgm's session ends.
+	session.SetCookies(map[string]string{"SID": "rotated-cookie"})
+	rowLock.Unlock()
+
+	require.Eventually(t, func() bool {
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		return len(f.connects) == 2
+	}, time.Second, time.Millisecond, "the login didn't reconnect")
+	require.True(t, session.HasCookies())
+	require.Equal(t, "rotated-cookie", f.savedMetadata().Session.Cookies["SID"])
+}
+
+// Third review, finding 3: an invalidation raised with the connection's context (as the paired-phone check
+// does) is saved, although disconnecting cancels that context, so a restart doesn't load the old pairing.
+func TestInvalidationWithConnectionContextIsSaved(t *testing.T) {
+	f := newReloginFixture(t)
+	session := googleSession("cookie")
+	_, err := f.old.replaceLoginSession(f.ctx, session, false, "", "", true)
+	require.NoError(t, err)
+	next := f.login.Client.(*GMClient)
+	require.True(t, f.savedMetadata().Session.HasPairing())
+	ctx := next.sessionContext()
+	require.NoError(t, ctx.Err())
+
+	next.invalidateSession(ctx, sessionRef{session: session}, status.BridgeState{
+		StateEvent: status.StateBadCredentials,
+		Error:      GMPairedPhoneGone,
+		UserAction: status.UserActionRelogin,
+	}, true, false)
+	require.Error(t, ctx.Err(), "the invalidation didn't end the connection")
+	require.False(t, f.savedMetadata().Session.HasPairing(), "the dropped pairing wasn't saved")
+}

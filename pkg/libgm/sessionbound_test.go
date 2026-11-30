@@ -128,7 +128,7 @@ func TestPostConnectAfterDisconnectSendsNothing(t *testing.T) {
 	cli.sessionHandler.queueMessageAck("message-id")
 	gen := cli.sessionGen.Load()
 	cli.Disconnect()
-	cli.postConnect(gen)
+	cli.postConnect(withSessionGen(context.Background(), gen))
 	if got := fake.count(util.SendMessageURLGoogle) + fake.count(util.AckMessagesURLGoogle); got != 0 {
 		t.Errorf("sent %d requests after the session ended", got)
 	}
@@ -154,5 +154,110 @@ func TestLateRequestRejectionDoesNotRecoverNextSession(t *testing.T) {
 	}
 	if got := fake.count(util.SendMessageURLGoogle); got != 1 {
 		t.Errorf("request sent %d times, want 1", got)
+	}
+}
+
+// Third review, finding 1: a ping recovery that passed its stop check before Disconnect (or a late caller
+// that still holds the client) can't make a disconnected or replaced client poll again. Reconnect only
+// replaces the connection of a connected client in the session generation the caller belongs to.
+func TestReconnectAfterDisconnectDoesNotPoll(t *testing.T) {
+	fake := newFakeGoogle(t)
+	polled := make(chan struct{}, 16)
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		polled <- struct{}{}
+		return respond(req, http.StatusInternalServerError, "text/plain", nil)
+	})
+	waitPoll := func(want bool, what string) {
+		t.Helper()
+		select {
+		case <-polled:
+			if !want {
+				t.Fatalf("polled %s", what)
+			}
+		case <-time.After(300 * time.Millisecond):
+			if want {
+				t.Fatalf("didn't poll %s", what)
+			}
+		}
+	}
+	cli, _ := newTestGoogleClient(t, fake)
+	if err := cli.connect(t.Context(), cli.sessionGen.Load()); err != nil {
+		t.Fatal(err)
+	}
+	waitPoll(true, "after connecting")
+	// What the ping recovery of the connection holds: a context bound to its session generation.
+	recoveryCtx := withSessionGen(t.Context(), cli.sessionGen.Load())
+	if err := cli.Reconnect(recoveryCtx); err != nil {
+		t.Fatalf("reconnecting a connected client failed: %v", err)
+	}
+	waitPoll(true, "after reconnecting a connected client")
+
+	cli.Disconnect()
+	if err := cli.Reconnect(recoveryCtx); !errors.Is(err, ErrClientDisconnected) {
+		t.Errorf("stale recovery reconnect returned %v, want ErrClientDisconnected", err)
+	}
+	waitPoll(false, "after a stale recovery reconnected a disconnected client")
+	if err := cli.Reconnect(context.Background()); !errors.Is(err, ErrClientDisconnected) {
+		t.Errorf("reconnect of a disconnected client returned %v, want ErrClientDisconnected", err)
+	}
+	waitPoll(false, "after reconnecting a disconnected client")
+}
+
+// Third review, finding 4: the give-up counters are about one version of the cookies. A rotation starts them
+// over (the backoff keeps growing), so failures of the replaced cookies can't spend the new ones' budget.
+func TestAuthFailureTrackerStartsOverWhenCookiesChange(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Second, 2 * time.Second, 3 * time.Second}, 3, 10*time.Minute, 30*time.Minute)
+	var tr authFailureTracker
+	start := time.Now()
+	tr.cookiesSeen(0, 1)
+	for i := 0; i < 3; i++ {
+		tr.record(0, start.Add(time.Duration(i)*time.Minute), authFailureRefreshRejected)
+	}
+	tr.cookiesSeen(0, 2)
+	now := start.Add(authGiveUpWindow)
+	giveUp, backoff, _ := tr.record(0, now, authFailureRejected)
+	if giveUp {
+		t.Fatal("gave up on new cookies over the failures of the replaced ones")
+	} else if backoff != 3*time.Second {
+		t.Errorf("backoff %s after a rotation, want it to keep growing", backoff)
+	}
+	if failures, rejections, first := tr.snapshot(); failures != 1 || rejections != 0 || !first.Equal(now) {
+		t.Errorf("after a rotation: %d failures, %d rejections since %s, want 1, 0 since %s", failures, rejections, first, now)
+	}
+}
+
+// Third review, finding 4: a late 401 of cookies that were replaced while the request was in flight doesn't
+// make the client give up at the hard deadline (naming the new cookies, which the recovery just confirmed).
+func TestLateRejectionOfReplacedCookiesDoesNotGiveUp(t *testing.T) {
+	withAuthTimings(t, []time.Duration{time.Millisecond}, 3, time.Hour, 50*time.Millisecond)
+	fake := newFakeGoogle(t)
+	var cli *Client
+	fake.handle(util.ReceiveMessagesURLGoogle, func(req *http.Request, n int) *http.Response {
+		switch {
+		case n < 4:
+			return respondUnauthorized(req)
+		case n == 4:
+			// Past the hard deadline, and the cookies rotate while this poll is in flight.
+			time.Sleep(60 * time.Millisecond)
+			cli.AuthData.SetCookies(map[string]string{"SID": "sid", "SAPISID": "sapisid", "__Secure-1PSIDTS": "rotated"})
+			return respondUnauthorized(req)
+		default:
+			return respond(req, http.StatusInternalServerError, "text/plain", nil)
+		}
+	})
+	fake.handle(util.RotateCookiesURL, func(req *http.Request, n int) *http.Response {
+		return respond(req, http.StatusForbidden, "text/plain", nil)
+	})
+	fake.handle(util.RegisterRefreshURL, refreshOK(t, "new-token"))
+	fake.handle(util.ConfigURL, configWithEmail(t, "user@example.com"))
+	cli, rec := newTestGoogleClient(t, fake)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	cli.doLongPoll(ctx, cli.newListener(), true, false, nil)
+	if got := fake.count(util.ReceiveMessagesURLGoogle); got < 5 {
+		t.Errorf("polled %d times, want the loop to keep polling after the late rejection", got)
+	}
+	if n := rec.countOf(isEvent[*events.ListenFatalError]); n != 0 {
+		t.Fatalf("got %d ListenFatalError events, want none", n)
 	}
 }

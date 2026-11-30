@@ -325,8 +325,9 @@ func (c *Client) DoGaiaPairing(ctx context.Context, emojiCallback func(string)) 
 	}
 	c.triggerEvent(&events.PairSuccessful{PhoneID: phoneID})
 
+	gen := c.sessionGen.Load()
 	go func() {
-		err := c.Reconnect(context.TODO())
+		err := c.connectAfterPairing(gen)
 		if err != nil {
 			c.Logger.Err(err).Msg("Failed to reconnect after Google pair success")
 		}
@@ -456,7 +457,7 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
 	listener := c.newListener()
 	go func() {
 		defer markConnected()
-		c.doLongPoll(bgCtx, listener, false, false, markConnected)
+		c.doLongPoll(bgCtx, listener, false, false, func(context.Context) { markConnected() })
 	}()
 	<-longPollConnected
 	ps := NewPairingSession(*destRegDev)
