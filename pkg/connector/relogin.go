@@ -18,7 +18,6 @@ package connector
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -31,15 +30,14 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
-	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
 // Re-login replaces the session of an existing login in place, so the login keeps its ID and portal ID
 // prefix and the rooms stay the same. QR and Google account pairing report unrelated phone IDs, so a login
-// remembers the ID of each method it was paired with (UserLoginMetadata.QRPhoneID and GooglePhoneID). The
-// first re-login with the other method has no ID to compare with: the bridge then compares the phone
-// numbers of the SIMs the new pairing reports with the ones it knows, and asks the user to confirm if it
-// can't tell.
+// remembers the ID of each method it was paired with (UserLoginMetadata.QRPhoneID and GooglePhoneID), and a
+// new pairing must match it. The first re-login with the other method has no ID to compare with, so the
+// bridge asks the user to confirm the switch before it shows the QR code or asks for cookies, and records
+// the new pairing's phone ID for later re-logins.
 
 var (
 	ErrPhoneNotVerified = bridgev2.RespError{
@@ -52,22 +50,24 @@ var (
 		ErrCode:    "FI.MAU.GMESSAGES.PHONE_OF_ANOTHER_USER",
 		StatusCode: http.StatusConflict,
 	}
+	ErrPhoneOfAnotherLogin = bridgev2.RespError{
+		Err:        "This phone already belongs to another of your logins. Use `relogin` with that login's ID instead.",
+		ErrCode:    "FI.MAU.GMESSAGES.PHONE_OF_ANOTHER_LOGIN",
+		StatusCode: http.StatusConflict,
+	}
 	ErrReloginCancelled = bridgev2.RespError{
-		Err:        "Re-login cancelled. The new pairing was removed and the login is unchanged.",
+		Err:        "Re-login cancelled. The login is unchanged.",
 		ErrCode:    "FI.MAU.GMESSAGES.RELOGIN_CANCELLED",
 		StatusCode: http.StatusBadRequest,
 	}
 )
 
 const (
-	LoginStepIDConfirmPhone = "fi.mau.gmessages.confirm_phone"
-	confirmPhoneFieldID     = "confirm"
-	confirmPhoneValue       = "confirm"
-	cancelPhoneValue        = "cancel"
+	LoginStepIDConfirmSwitch = "fi.mau.gmessages.confirm_switch"
+	confirmSwitchFieldID     = "confirm"
+	confirmSwitchValue       = "confirm"
+	cancelSwitchValue        = "cancel"
 )
-
-// phoneSIMProbeTimeout is how long a re-login waits for the newly paired phone to report its SIMs.
-var phoneSIMProbeTimeout = 45 * time.Second
 
 // loginLock serializes writes of a login's database row between the clients of that login: a client that a
 // re-login replaced must not write its metadata over the new session's.
@@ -95,222 +95,80 @@ func samePhoneID(known, phoneID string, qr bool) bool {
 	return strings.EqualFold(known, phoneID)
 }
 
-// pendingRelogin is a pairing that will replace the session of previous.
-type pendingRelogin struct {
-	previous   *GMClient
-	session    *libgm.AuthData
-	qr         bool
-	phoneID    string
-	remoteName string
+// needsSwitchConfirmation reports whether a re-login of gc with the given pairing method has no phone ID to
+// verify the new pairing against, so the user has to confirm it's the same phone.
+func (gc *GMClient) needsSwitchConfirmation(qr bool) bool {
+	return gc.Meta.knownPhoneID(gc.UserLogin.ID, qr) == ""
 }
 
-// unpair removes the pairing from the phone, for a re-login that won't use it.
-func (pr *pendingRelogin) unpair(gc *GMConnector, log zerolog.Logger) {
-	if pr == nil || pr.session == nil {
-		return
-	} else if hooks := gc.testHooks; hooks != nil {
-		hooks.unpair(pr.session)
-		return
+func confirmSwitchStep(ul *bridgev2.UserLogin, qr bool) *bridgev2.LoginStep {
+	method := "Google account"
+	if qr {
+		method = "QR code"
 	}
-	cli := libgm.NewClient(pr.session, nil, log.With().Str("component", "relogin unpair").Logger(), gc.br.GetHTTPClientSettings())
-	ctx, cancel := context.WithTimeout(log.WithContext(gc.br.BackgroundCtx), 30*time.Second)
-	defer cancel()
-	if err := cli.Unpair(ctx); err != nil {
-		log.Warn().Err(err).Msg("Failed to remove the unused pairing from the phone")
-	}
-	cli.Disconnect()
-}
-
-type phoneIdentity int
-
-const (
-	phoneUnknown phoneIdentity = iota
-	phoneMatches
-	phoneDiffers
-)
-
-// simPhoneNumbers returns the digits of the phone numbers the SIMs report, in both the international and
-// the formatted form (which may be national), so that sessions that report different forms still match.
-func simPhoneNumbers(sims []*gmproto.SIMCard) map[string]struct{} {
-	numbers := make(map[string]struct{})
-	for _, sim := range sims {
-		for _, number := range []string{sim.GetSIMData().GetInternationalPhoneNumber(), sim.GetSIMData().GetFormattedPhoneNumber()} {
-			var digits strings.Builder
-			for _, r := range number {
-				if r >= '0' && r <= '9' {
-					digits.WriteRune(r)
-				}
-			}
-			// Short codes aren't an identity.
-			if digits.Len() >= 6 {
-				numbers[digits.String()] = struct{}{}
-			}
-		}
-	}
-	return numbers
-}
-
-// comparePhoneSIMs says whether the SIMs a new pairing reports belong to the phone the login knows. One
-// shared phone number is enough (a SIM may have been replaced); no shared number while both sides report
-// numbers means another phone.
-func comparePhoneSIMs(known, fresh []*gmproto.SIMCard) phoneIdentity {
-	knownNumbers, freshNumbers := simPhoneNumbers(known), simPhoneNumbers(fresh)
-	if len(knownNumbers) == 0 || len(freshNumbers) == 0 {
-		return phoneUnknown
-	}
-	for number := range freshNumbers {
-		if _, ok := knownNumbers[number]; ok {
-			return phoneMatches
-		}
-	}
-	return phoneDiffers
-}
-
-// probePhoneSIMs connects the new pairing briefly and returns the SIMs the phone reports in its settings,
-// or nil if it doesn't report any in time.
-func (gc *GMConnector) probePhoneSIMs(ctx context.Context, session *libgm.AuthData, pushKeys *libgm.PushKeys) ([]*gmproto.SIMCard, error) {
-	if hooks := gc.testHooks; hooks != nil {
-		return hooks.probeSIMs(ctx, session)
-	}
-	log := zerolog.Ctx(ctx).With().Str("component", "phone identity check").Logger()
-	probeCtx, cancel := context.WithTimeout(log.WithContext(gc.br.BackgroundCtx), phoneSIMProbeTimeout)
-	defer cancel()
-	stop := context.AfterFunc(ctx, cancel)
-	defer stop()
-	cli := libgm.NewClient(session, pushKeys, log, gc.br.GetHTTPClientSettings())
-	sims := make(chan []*gmproto.SIMCard, 1)
-	cli.SetEventHandler(func(evt any) {
-		if settings, ok := evt.(*gmproto.Settings); ok && len(settings.GetSIMCards()) > 0 {
-			select {
-			case sims <- settings.GetSIMCards():
-			default:
-			}
-		}
-	})
-	defer cli.Disconnect()
-	if err := cli.Connect(probeCtx); err != nil {
-		return nil, err
-	}
-	select {
-	case result := <-sims:
-		return result, nil
-	case <-probeCtx.Done():
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		log.Warn().Msg("Phone didn't report its SIMs in time")
-		return nil, nil
-	}
-}
-
-// verifyNewPhone checks that the pairing in pr belongs to the phone of the login it replaces, for a pairing
-// method the login has no phone ID for yet.
-func (gc *GMConnector) verifyNewPhone(ctx context.Context, pr *pendingRelogin) (phoneIdentity, error) {
-	known := pr.previous.Meta.GetSIMs()
-	if len(known) == 0 {
-		return phoneUnknown, nil
-	}
-	fresh, err := gc.probePhoneSIMs(ctx, pr.session, pr.previous.Meta.PublicPushKeys())
-	log := zerolog.Ctx(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return phoneUnknown, err
-		}
-		log.Warn().Err(err).Msg("Failed to read the SIMs of the new pairing")
-		return phoneUnknown, nil
-	}
-	result := comparePhoneSIMs(known, fresh)
-	log.Info().
-		Int("known_sims", len(known)).
-		Int("reported_sims", len(fresh)).
-		Int("result", int(result)).
-		Msg("Compared the SIMs of the new pairing with the login's")
-	return result, nil
-}
-
-// finishRelogin replaces the session of the login in pr with the new pairing, after checking that it's the
-// same phone. If the bridge can't tell, it returns a step that asks the user to confirm.
-func (gc *GMConnector) finishRelogin(ctx context.Context, pr *pendingRelogin) (*bridgev2.LoginStep, error) {
-	ul := pr.previous.UserLogin
-	verified := false
-	if pr.previous.Meta.knownPhoneID(ul.ID, pr.qr) == "" {
-		identity, err := gc.verifyNewPhone(ctx, pr)
-		if err != nil {
-			return nil, err
-		}
-		switch identity {
-		case phoneDiffers:
-			go pr.unpair(gc, ul.Log)
-			return nil, ErrPairDifferentPhone
-		case phoneUnknown:
-			return confirmPhoneStep(ul), nil
-		}
-		verified = true
-	}
-	return gc.applyRelogin(ctx, pr, verified)
-}
-
-func (gc *GMConnector) applyRelogin(ctx context.Context, pr *pendingRelogin, verified bool) (*bridgev2.LoginStep, error) {
-	ul, err := pr.previous.replaceLoginSession(ctx, pr.session, pr.qr, pr.phoneID, pr.remoteName, verified)
-	if err != nil {
-		if errors.Is(err, ErrPairDifferentPhone) {
-			go pr.unpair(gc, pr.previous.UserLogin.Log)
-		}
-		return nil, err
-	}
-	return completeLoginStep(ul, true), nil
-}
-
-func confirmPhoneStep(ul *bridgev2.UserLogin) *bridgev2.LoginStep {
 	return &bridgev2.LoginStep{
-		Type:         bridgev2.LoginStepTypeUserInput,
-		StepID:       LoginStepIDConfirmPhone,
-		Instructions: msgStepConfirmPhoneInstructions.Render(map[string]any{"login_id": string(ul.ID)}),
+		Type:   bridgev2.LoginStepTypeUserInput,
+		StepID: LoginStepIDConfirmSwitch,
+		Instructions: msgStepConfirmSwitchInstructions.Render(map[string]any{
+			"login_id": string(ul.ID),
+			"method":   method,
+		}),
 		UserInputParams: &bridgev2.LoginUserInputParams{
 			Fields: []bridgev2.LoginInputDataField{{
 				Type:        bridgev2.LoginInputFieldTypeSelect,
-				ID:          confirmPhoneFieldID,
-				Name:        msgFieldConfirmPhoneName.Message(),
-				Description: msgFieldConfirmPhoneDescription.Message(),
+				ID:          confirmSwitchFieldID,
+				Name:        msgFieldConfirmSwitchName.Message(),
+				Description: msgFieldConfirmSwitchDescription.Message(),
 				Options: []bridgev2.LoginInputOption{
-					{Value: confirmPhoneValue, Label: msgOptionConfirmPhone.Message()},
-					{Value: cancelPhoneValue, Label: msgOptionCancelPhone.Message()},
+					{Value: confirmSwitchValue, Label: msgOptionConfirmSwitch.Message()},
+					{Value: cancelSwitchValue, Label: msgOptionCancelSwitch.Message()},
 				},
 			}},
 		},
 	}
 }
 
-// submitPhoneConfirmation finishes a re-login that waited for the user to confirm the phone.
-func (gc *GMConnector) submitPhoneConfirmation(ctx context.Context, pr *pendingRelogin, input map[string]string) (*bridgev2.LoginStep, error) {
-	if pr == nil {
-		return nil, errors.New("no re-login is waiting for confirmation")
+// checkSwitchConfirmation returns nil if the user confirmed the switch to a new pairing method.
+func checkSwitchConfirmation(input map[string]string) error {
+	if strings.TrimSpace(strings.ToLower(input[confirmSwitchFieldID])) != confirmSwitchValue {
+		return ErrReloginCancelled
 	}
-	if strings.TrimSpace(strings.ToLower(input[confirmPhoneFieldID])) != confirmPhoneValue {
-		go pr.unpair(gc, pr.previous.UserLogin.Log)
-		return nil, ErrReloginCancelled
-	}
-	return gc.applyRelogin(ctx, pr, true)
+	return nil
 }
 
-// existingLoginForPhone finds the login of user that phoneID already belongs to under another login ID,
-// such as a Google account login that later paired with QR. It fails if the phone belongs to a login of
-// another user. A login with the phone ID as its own ID is left to NewLogin.
-func (gc *GMConnector) existingLoginForPhone(ctx context.Context, user *bridgev2.User, qr bool, phoneID string) (*GMClient, error) {
-	match, err := gc.loginIDForPhone(ctx, user, qr, phoneID)
-	if err != nil || match == "" {
-		return nil, err
-	}
-	ul, err := gc.br.GetExistingUserLoginByID(ctx, match)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load login %s: %w", match, err)
-	} else if ul == nil {
-		return nil, bridgev2.ErrLoginChangedConcurrently
-	}
-	return getReloginClient(user, ul)
+// stagedPairing is a pairing that was created on the phone but isn't stored in a login yet. If the login
+// can't use it, it's removed from the phone, once.
+type stagedPairing struct {
+	session *libgm.AuthData
+	once    sync.Once
 }
 
-// loginIDForPhone returns the ID of the login of user that phoneID belongs to under another ID, if any.
+// keep marks the pairing as stored in a login, so revoke does nothing.
+func (sp *stagedPairing) keep() {
+	sp.once.Do(func() {})
+}
+
+func (sp *stagedPairing) revoke(gc *GMConnector, log zerolog.Logger) {
+	sp.once.Do(func() {
+		if hooks := gc.testHooks; hooks != nil {
+			hooks.unpair(sp.session)
+			return
+		}
+		go func() {
+			cli := libgm.NewClient(sp.session, nil, log.With().Str("component", "relogin unpair").Logger(), gc.br.GetHTTPClientSettings())
+			ctx, cancel := context.WithTimeout(log.WithContext(gc.br.BackgroundCtx), 30*time.Second)
+			defer cancel()
+			if err := cli.Unpair(ctx); err != nil {
+				log.Warn().Err(err).Msg("Failed to remove the unused pairing from the phone")
+			}
+			cli.Disconnect()
+		}()
+	})
+}
+
+// loginIDForPhone returns the ID of the login of user that phoneID belongs to, as its own ID or as the
+// phone ID of a pairing it had, if any. It fails if the phone belongs to a login of another user. Callers
+// that store the phone ID hold GMConnector.phoneClaimLock across the lookup and the write.
 func (gc *GMConnector) loginIDForPhone(ctx context.Context, user *bridgev2.User, qr bool, phoneID string) (networkid.UserLoginID, error) {
 	userIDs, err := gc.br.DB.UserLogin.GetAllUserIDsWithLogins(ctx)
 	if err != nil {
@@ -324,18 +182,45 @@ func (gc *GMConnector) loginIDForPhone(ctx context.Context, user *bridgev2.User,
 		}
 		for _, login := range logins {
 			meta, _ := login.Metadata.(*UserLoginMetadata)
-			sameID := string(login.ID) == phoneID
-			alias := meta != nil && !sameID && samePhoneID(meta.knownPhoneID(login.ID, qr), phoneID, qr)
-			if !sameID && !alias {
+			if string(login.ID) != phoneID && (meta == nil || !samePhoneID(meta.knownPhoneID(login.ID, qr), phoneID, qr)) {
 				continue
 			} else if login.UserMXID != user.MXID {
 				return "", ErrPhoneOfAnotherUser
-			} else if alias {
-				match = login.ID
+			} else if match != "" && match != login.ID {
+				return "", fmt.Errorf("phone %s belongs to both login %s and %s", phoneID, match, login.ID)
 			}
+			match = login.ID
 		}
 	}
 	return match, nil
+}
+
+// reloginTarget returns the login a new pairing of phoneID goes into: previous for an explicit re-login, the
+// login the phone already belongs to, or nil for a new login. It must be called with phoneClaimLock held.
+func (gc *GMConnector) reloginTarget(ctx context.Context, user *bridgev2.User, previous *GMClient, qr bool, phoneID string) (*GMClient, error) {
+	owner, err := gc.loginIDForPhone(ctx, user, qr, phoneID)
+	if err != nil {
+		return nil, err
+	} else if previous != nil {
+		if owner != "" && owner != previous.UserLogin.ID {
+			return nil, ErrPhoneOfAnotherLogin
+		}
+		return previous, nil
+	} else if owner == "" {
+		return nil, nil
+	}
+	var ul *bridgev2.UserLogin
+	if hooks := gc.testHooks; hooks != nil && hooks.loginByID != nil {
+		ul = hooks.loginByID(owner)
+	} else {
+		ul, err = gc.br.GetExistingUserLoginByID(ctx, owner)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to load login %s: %w", owner, err)
+	} else if ul == nil {
+		return nil, bridgev2.ErrLoginChangedConcurrently
+	}
+	return getReloginClient(user, ul)
 }
 
 const updateLoginSessionQuery = `
@@ -344,12 +229,14 @@ const updateLoginSessionQuery = `
 `
 
 // replaceLoginSession swaps in a new session for this login in place, keeping its ID and portal prefix, and
-// connects it. identityVerified says that the caller checked that the pairing belongs to the login's phone
-// when there's no phone ID for this pairing method to compare with.
+// connects it. switchConfirmed says that the user confirmed the pairing belongs to the login's phone when
+// there's no phone ID for this pairing method to compare with.
 //
 // It fails without changing anything if the login was deleted or is being deleted (bridgev2 disconnects
-// the client before deleting it), or if the database row is gone.
-func (gc *GMClient) replaceLoginSession(ctx context.Context, session *libgm.AuthData, qr bool, phoneID, remoteName string, identityVerified bool) (*bridgev2.UserLogin, error) {
+// the client before deleting it), if the database row is gone, or if ctx is cancelled before the swap is
+// stored. If it returns an error together with the login, the swap was stored but the login was removed
+// before the new session could connect.
+func (gc *GMClient) replaceLoginSession(ctx context.Context, session *libgm.AuthData, qr bool, phoneID, remoteName string, switchConfirmed bool) (*bridgev2.UserLogin, error) {
 	gc.sessionLock.Lock()
 	defer gc.sessionLock.Unlock()
 	ul := gc.UserLogin
@@ -359,32 +246,35 @@ func (gc *GMClient) replaceLoginSession(ctx context.Context, session *libgm.Auth
 	known := gc.Meta.knownPhoneID(ul.ID, qr)
 	if phoneID != "" && known != "" && !samePhoneID(known, phoneID, qr) {
 		return nil, ErrPairDifferentPhone
-	} else if known == "" && !identityVerified {
+	} else if known == "" && !switchConfirmed {
 		return nil, ErrPhoneNotVerified
 	}
-	replacement := gc.Meta.withSession(ul.ID, session, qr, phoneID)
-	next, err := gc.Main.newGMClient(ctx, ul, replacement)
+	next, err := gc.Main.newGMClient(ctx, ul, gc.Meta)
 	if err != nil {
 		return nil, err
 	} else if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	wasLoggedIn := gc.IsLoggedIn()
-	if err = gc.commitReplacement(next, remoteName); err != nil {
+	if err = gc.commitReplacement(ctx, next, session, qr, phoneID, remoteName); err != nil {
 		if wasLoggedIn {
 			go gc.reconnect(ul.Log.WithContext(gc.Main.br.BackgroundCtx))
 		}
 		return nil, err
 	}
 	if !next.connectAfterReplace(ul.Log.WithContext(gc.Main.br.BackgroundCtx)) {
-		return nil, fmt.Errorf("%w: the login was removed during the re-login", bridgev2.ErrLoginChangedConcurrently)
+		return ul, fmt.Errorf("%w: the login was removed during the re-login", bridgev2.ErrLoginChangedConcurrently)
 	}
+	// Something that saved the whole login row while the swap was stored (such as bridgev2 creating the
+	// login's space room) may have written the old session back. Save again shortly, from the new client.
+	next.scheduleSessionSave("re-login")
 	return ul, nil
 }
 
-// commitReplacement stops this client and makes next the client of the login, in memory and in the
-// database. It must be called with sessionLock held.
-func (gc *GMClient) commitReplacement(next *GMClient, remoteName string) error {
+// commitReplacement stops this client, puts the new session into the login's metadata and makes next the
+// client of the login, in memory and in the database. The metadata object stays the same, so any save of
+// the login row writes the current session. It must be called with sessionLock held.
+func (gc *GMClient) commitReplacement(ctx context.Context, next *GMClient, session *libgm.AuthData, qr bool, phoneID, remoteName string) error {
 	ul := gc.UserLogin
 	// Stop the old session first, so nothing it still does (handling events, saving, reactivating) reaches
 	// the login after the swap.
@@ -396,26 +286,33 @@ func (gc *GMClient) commitReplacement(next *GMClient, remoteName string) error {
 	lock := gc.Main.loginLock(ul.ID)
 	lock.Lock()
 	defer lock.Unlock()
-	oldMeta, oldName := ul.Metadata, ul.RemoteName
-	ul.Metadata = next.Meta
+	// The re-login may have been cancelled while the old session's events drained.
+	if err := ctx.Err(); err != nil {
+		gc.replaced.Store(false)
+		return err
+	}
+	previous := gc.Meta.swapSession(ul.ID, session, qr, phoneID)
+	oldName := ul.RemoteName
 	if remoteName != "" {
 		ul.RemoteName = remoteName
 	}
-	ctx := ul.Log.WithContext(gc.Main.br.BackgroundCtx)
-	res, err := ul.Bridge.DB.UserLogin.GetDB().Exec(ctx, updateLoginSessionQuery,
-		ul.BridgeID, ul.UserMXID, ul.ID, ul.RemoteName, dbutil.JSON{Data: next.Meta})
+	dbCtx := ul.Log.WithContext(gc.Main.br.BackgroundCtx)
+	res, err := ul.Bridge.DB.UserLogin.GetDB().Exec(dbCtx, updateLoginSessionQuery,
+		ul.BridgeID, ul.UserMXID, ul.ID, ul.RemoteName, dbutil.JSON{Data: gc.Meta})
 	var rows int64
 	if err == nil {
 		rows, err = res.RowsAffected()
 	}
 	if err != nil || rows != 1 {
-		ul.Metadata, ul.RemoteName = oldMeta, oldName
+		gc.Meta.restoreSession(previous)
+		ul.RemoteName = oldName
 		gc.replaced.Store(false)
 		if err != nil {
 			return fmt.Errorf("failed to save replacement login session: %w", err)
 		}
 		return fmt.Errorf("%w: the login was deleted during the re-login", bridgev2.ErrLoginChangedConcurrently)
 	}
+	next.NewClient()
 	ul.Client = next
 	gc.successor = next
 	return nil

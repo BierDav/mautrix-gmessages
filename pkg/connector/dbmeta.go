@@ -226,6 +226,13 @@ func (ulm *UserLoginMetadata) clearUnlocked() {
 	ulm.PushKeys = nil
 }
 
+// currentSession returns the session, which a re-login may replace concurrently.
+func (ulm *UserLoginMetadata) currentSession() *libgm.AuthData {
+	ulm.lock.RLock()
+	defer ulm.lock.RUnlock()
+	return ulm.Session
+}
+
 func (ulm *UserLoginMetadata) AddSelfParticipantID(id string) bool {
 	if id == "" {
 		return false

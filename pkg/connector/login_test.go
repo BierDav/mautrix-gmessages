@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/util/dbutil"
 	_ "go.mau.fi/util/dbutil/litestream"
+	"go.mau.fi/util/exhttp"
 	"go.mau.fi/util/jsontime"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -39,9 +40,9 @@ type reloginFixture struct {
 	portalKey networkid.PortalKey
 
 	lock     sync.Mutex
-	sims     []*gmproto.SIMCard
 	unpaired []*libgm.AuthData
 	connects []*GMClient
+	logins   map[networkid.UserLoginID]*bridgev2.UserLogin
 }
 
 func sim(participantID, number string) *gmproto.SIMCard {
@@ -53,7 +54,10 @@ func sim(participantID, number string) *gmproto.SIMCard {
 
 // newReloginFixture sets up a Google account login with one portal and two known SIMs, like the owner's.
 func newReloginFixture(t *testing.T) *reloginFixture {
-	f := &reloginFixture{t: t, ctx: t.Context()}
+	f := &reloginFixture{t: t, ctx: t.Context(), logins: make(map[networkid.UserLoginID]*bridgev2.UserLogin)}
+	oldDelay := qrPairSettleDelay
+	qrPairSettleDelay = time.Millisecond
+	t.Cleanup(func() { qrPairSettleDelay = oldDelay })
 	log := zerolog.Nop()
 	db, err := dbutil.NewWithDialect(filepath.Join(t.TempDir(), "bridge.db"), "sqlite3-fk-wal")
 	require.NoError(t, err)
@@ -61,11 +65,6 @@ func newReloginFixture(t *testing.T) *reloginFixture {
 	f.db = db
 	f.connector = &GMConnector{}
 	f.connector.testHooks = &testHooks{
-		probeSIMs: func(ctx context.Context, session *libgm.AuthData) ([]*gmproto.SIMCard, error) {
-			f.lock.Lock()
-			defer f.lock.Unlock()
-			return f.sims, nil
-		},
 		unpair: func(session *libgm.AuthData) {
 			f.lock.Lock()
 			f.unpaired = append(f.unpaired, session)
@@ -76,8 +75,13 @@ func newReloginFixture(t *testing.T) *reloginFixture {
 			f.connects = append(f.connects, gc)
 			f.lock.Unlock()
 		},
+		loginByID: func(id networkid.UserLoginID) *bridgev2.UserLogin {
+			f.lock.Lock()
+			defer f.lock.Unlock()
+			return f.logins[id]
+		},
 	}
-	f.br = &bridgev2.Bridge{DB: database.New("", f.connector.GetDBMetaTypes(), db), BackgroundCtx: f.ctx}
+	f.br = &bridgev2.Bridge{ID: "test", DB: database.New("test", f.connector.GetDBMetaTypes(), db), BackgroundCtx: f.ctx}
 	f.connector.br = f.br
 	f.connector.DB = gmdb.New("", db, log)
 	require.NoError(t, f.br.DB.Upgrade(f.ctx))
@@ -106,6 +110,7 @@ func newReloginFixture(t *testing.T) *reloginFixture {
 	require.NoError(t, f.br.DB.UserLogin.Insert(f.ctx, f.login.UserLogin))
 	require.NoError(t, f.connector.LoadUserLogin(f.ctx, f.login))
 	f.old = f.login.Client.(*GMClient)
+	f.logins[f.login.ID] = f.login
 	f.portalKey = f.old.MakePortalKey("9")
 	require.NoError(t, f.br.DB.Portal.Insert(f.ctx, &database.Portal{PortalKey: f.portalKey, MXID: "!existing:example.com"}))
 	_, err = f.br.DB.UserPortal.GetOrCreate(f.ctx, f.login.UserLogin, f.portalKey)
@@ -128,8 +133,27 @@ func (f *reloginFixture) savedMetadata() *UserLoginMetadata {
 	return row.Metadata.(*UserLoginMetadata)
 }
 
-func (f *reloginFixture) pending(session *libgm.AuthData, qr bool, phoneID string) *pendingRelogin {
-	return &pendingRelogin{previous: f.login.Client.(*GMClient), session: session, qr: qr, phoneID: phoneID}
+// addLogin stores and loads another login with the given owner, ID and phone IDs.
+func (f *reloginFixture) addLogin(owner id.UserID, loginID networkid.UserLoginID, qrPhoneID string) *bridgev2.UserLogin {
+	if owner != f.user.MXID {
+		require.NoError(f.t, f.br.DB.User.Insert(f.ctx, &database.User{MXID: owner}))
+	}
+	ul := &bridgev2.UserLogin{Bridge: f.br, UserLogin: &database.UserLogin{
+		ID:       loginID,
+		UserMXID: owner,
+		Metadata: &UserLoginMetadata{IDPrefix: string(loginID), Session: qrSession(qrPhoneID), QRPhoneID: qrPhoneID},
+	}}
+	require.NoError(f.t, f.br.DB.UserLogin.Insert(f.ctx, ul.UserLogin))
+	require.NoError(f.t, f.connector.LoadUserLogin(f.ctx, ul))
+	f.lock.Lock()
+	f.logins[loginID] = ul
+	f.lock.Unlock()
+	return ul
+}
+
+// pairing returns a libgm client that just finished pairing session.
+func (f *reloginFixture) pairing(session *libgm.AuthData) *libgm.Client {
+	return libgm.NewClient(session, nil, zerolog.Nop(), exhttp.ClientSettings{})
 }
 
 func (f *reloginFixture) unpairedSessions() []*libgm.AuthData {
@@ -195,79 +219,6 @@ func TestReloginPreservesExistingPortals(t *testing.T) {
 	require.Len(t, logins, 1)
 }
 
-// Finding 1: the first QR pairing of a Google account login is checked against the SIM phone numbers the
-// bridge knows, so another phone can't take over the login's rooms.
-func TestFirstCrossFlowReloginChecksPhoneSIMs(t *testing.T) {
-	t.Run("same phone", func(t *testing.T) {
-		f := newReloginFixture(t)
-		// The same phone, reporting its numbers in another format and one SIM in another slot.
-		f.sims = []*gmproto.SIMCard{sim("5", "+436641234567"), sim("6", "")}
-		step, err := f.connector.finishRelogin(f.ctx, f.pending(qrSession("qr-phone"), true, "qr-phone"))
-		require.NoError(t, err)
-		require.Equal(t, bridgev2.LoginStepTypeComplete, step.Type)
-		require.Equal(t, f.login.ID, step.CompleteParams.UserLoginID)
-		require.NotSame(t, f.old, f.login.Client)
-		require.Equal(t, "qr-phone", f.savedMetadata().QRPhoneID)
-	})
-	t.Run("other phone", func(t *testing.T) {
-		f := newReloginFixture(t)
-		f.sims = []*gmproto.SIMCard{sim("1", "+43 699 0000000")}
-		session := qrSession("other-phone")
-		_, err := f.connector.finishRelogin(f.ctx, f.pending(session, true, "other-phone"))
-		require.ErrorIs(t, err, ErrPairDifferentPhone)
-		require.Same(t, f.old, f.login.Client)
-		require.Empty(t, f.savedMetadata().QRPhoneID)
-		require.Eventually(t, func() bool { return len(f.unpairedSessions()) == 1 }, time.Second, time.Millisecond)
-		require.Same(t, session, f.unpairedSessions()[0])
-	})
-	t.Run("unknown asks for confirmation", func(t *testing.T) {
-		f := newReloginFixture(t)
-		f.sims = nil
-		pending := f.pending(qrSession("qr-phone"), true, "qr-phone")
-		step, err := f.connector.finishRelogin(f.ctx, pending)
-		require.NoError(t, err)
-		require.Equal(t, bridgev2.LoginStepTypeUserInput, step.Type)
-		require.Equal(t, LoginStepIDConfirmPhone, step.StepID)
-		require.Contains(t, step.Instructions.Text, testGoogleLoginID)
-		require.Same(t, f.old, f.login.Client)
-
-		step, err = f.connector.submitPhoneConfirmation(f.ctx, pending, map[string]string{confirmPhoneFieldID: "confirm"})
-		require.NoError(t, err)
-		require.Equal(t, bridgev2.LoginStepTypeComplete, step.Type)
-		require.NotSame(t, f.old, f.login.Client)
-		require.Equal(t, "qr-phone", f.savedMetadata().QRPhoneID)
-	})
-	t.Run("cancelled confirmation", func(t *testing.T) {
-		f := newReloginFixture(t)
-		f.sims = nil
-		pending := f.pending(qrSession("qr-phone"), true, "qr-phone")
-		_, err := f.connector.finishRelogin(f.ctx, pending)
-		require.NoError(t, err)
-		_, err = f.connector.submitPhoneConfirmation(f.ctx, pending, map[string]string{confirmPhoneFieldID: "cancel"})
-		require.ErrorIs(t, err, ErrReloginCancelled)
-		require.Same(t, f.old, f.login.Client)
-		require.Eventually(t, func() bool { return len(f.unpairedSessions()) == 1 }, time.Second, time.Millisecond)
-	})
-	t.Run("known QR phone skips the check", func(t *testing.T) {
-		f := newReloginFixture(t)
-		f.metadata.QRPhoneID = "qr-phone"
-		f.sims = []*gmproto.SIMCard{sim("1", "+43 699 0000000")}
-		step, err := f.connector.finishRelogin(f.ctx, f.pending(qrSession("qr-phone"), true, "qr-phone"))
-		require.NoError(t, err)
-		require.Equal(t, bridgev2.LoginStepTypeComplete, step.Type)
-	})
-}
-
-func TestComparePhoneSIMs(t *testing.T) {
-	known := []*gmproto.SIMCard{sim("1", "+43 664 1234567"), sim("2", "+43 676 7654321")}
-	require.Equal(t, phoneMatches, comparePhoneSIMs(known, []*gmproto.SIMCard{sim("9", "+43 676 765 43 21")}))
-	require.Equal(t, phoneDiffers, comparePhoneSIMs(known, []*gmproto.SIMCard{sim("1", "+43 699 0000000")}))
-	require.Equal(t, phoneUnknown, comparePhoneSIMs(known, []*gmproto.SIMCard{sim("1", "")}))
-	require.Equal(t, phoneUnknown, comparePhoneSIMs(nil, known))
-	// Short codes aren't an identity.
-	require.Equal(t, phoneUnknown, comparePhoneSIMs([]*gmproto.SIMCard{sim("1", "112")}, []*gmproto.SIMCard{sim("1", "112")}))
-}
-
 // Finding 3: a re-login must not report success for a login that was deleted or is being deleted.
 func TestReloginFailsForDeletedLogin(t *testing.T) {
 	t.Run("row deleted", func(t *testing.T) {
@@ -320,9 +271,9 @@ func TestReplacedClientCannotActOnLogin(t *testing.T) {
 
 	// The paired-phone check writes through saveLogin, which a replaced client can't use any more.
 	f.old.Meta.PhoneCheckedAt = jsontime.UnixNow()
-	f.old.Meta.Session = libgm.NewAuthData()
 	require.NoError(t, f.old.saveLogin(f.ctx))
 	saved := f.savedMetadata()
+	require.Zero(t, saved.PhoneCheckedAt)
 	require.Equal(t, []byte("qr-token"), saved.Session.TachyonAuthToken)
 	require.Equal(t, "qr-phone", saved.QRPhoneID)
 }
@@ -339,7 +290,7 @@ func TestLoginForPhoneResolvesAliasesAndOwnership(t *testing.T) {
 	require.Equal(t, f.login.ID, match)
 	match, err = f.connector.loginIDForPhone(f.ctx, f.user, false, testGoogleLoginID)
 	require.NoError(t, err)
-	require.Empty(t, match, "the login's own ID is left to NewLogin")
+	require.Equal(t, f.login.ID, match, "the login's own ID belongs to it too")
 	match, err = f.connector.loginIDForPhone(f.ctx, f.user, false, "USER@example.com/1795647516394")
 	require.NoError(t, err)
 	require.Equal(t, f.login.ID, match, "Google account emails are case-insensitive")
@@ -376,7 +327,6 @@ func TestQRAuthExhaustionDropsPairing(t *testing.T) {
 	require.Equal(t, "qr-phone", saved.QRPhoneID)
 	require.Equal(t, testGoogleLoginID, saved.GooglePhoneID)
 	require.Len(t, saved.SIMMetadata, 2)
-	require.Equal(t, phoneMatches, comparePhoneSIMs(saved.GetSIMs(), []*gmproto.SIMCard{sim("1", "+436641234567")}))
 }
 
 func TestReloginRejectsAnotherUsersLogin(t *testing.T) {
