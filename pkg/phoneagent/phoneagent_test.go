@@ -225,10 +225,15 @@ func TestMatches(t *testing.T) {
 	assert.True(t, Matches(sms(DirIn, now, "aa"), &unknown))
 
 	group := &SeenMessage{Timestamp: now, Outgoing: true, Protocol: ProtocolMMS, ParticipantHashes: []string{"aa", "bb", "cc"}}
-	assert.True(t, Matches(sms(DirOut, now, "cc", "aa", "bb"), group))
-	assert.False(t, Matches(sms(DirOut, now, "aa", "bb"), group), "subset of several addresses")
-	assert.True(t, Matches(sms(DirOut, now, "bb"), group), "single address in group")
-	assert.False(t, Matches(sms(DirOut, now), group), "no addresses")
+	mms := func(addrs ...string) *SMSEvent {
+		evt := sms(DirOut, now, addrs...)
+		evt.Kind = ProtocolMMS
+		return evt
+	}
+	assert.True(t, Matches(mms("cc", "aa", "bb"), group))
+	assert.False(t, Matches(mms("aa", "bb"), group), "subset of several addresses")
+	assert.True(t, Matches(mms("bb"), group), "single address in group")
+	assert.False(t, Matches(mms(), group), "no addresses")
 }
 
 func TestShouldCheck(t *testing.T) {
@@ -265,13 +270,13 @@ func TestMatcher(t *testing.T) {
 	assert.Same(t, evt, m.AddSeen(&SeenMessage{ConversationID: "2", MessageID: "m2", Timestamp: now.Add(time.Second), Protocol: ProtocolSMS, ParticipantHashes: []string{"bb"}}, now.Add(time.Second)))
 	assert.Equal(t, 0, m.PendingCount())
 
-	// One message matches only one event: a second identical event is pending,
-	// and a status update of the same message doesn't count as another message
+	// One message matches only one row: a second row is pending, and a status update of the same
+	// message doesn't count as another message
 	m.AddSeen(&SeenMessage{ConversationID: "3", MessageID: "m3", Timestamp: now, Protocol: ProtocolSMS, ParticipantHashes: []string{"cc"}}, now)
 	m.AddSeen(&SeenMessage{ConversationID: "3", MessageID: "m3", Timestamp: now, Protocol: ProtocolSMS, ParticipantHashes: []string{"cc"}}, now)
 	_, matched = m.AddSMS(sms(DirIn, now, "cc"), now)
 	assert.NotNil(t, matched)
-	pending, _ = m.AddSMS(sms(DirIn, now, "cc"), now)
+	pending, _ = m.AddSMS(sms(DirIn, now.Add(time.Second), "cc"), now)
 	assert.True(t, pending)
 
 	// Unchecked events are neither pending nor matched
@@ -285,6 +290,92 @@ func TestMatcher(t *testing.T) {
 	require.Len(t, missed, 1)
 	assert.Equal(t, []string{"cc"}, missed[0].Addrs)
 	assert.Empty(t, m.TakeMissed(now.Add(time.Hour)))
+}
+
+func TestMatchesKindAndSIM(t *testing.T) {
+	now := time.Now()
+	smsMsg := &SeenMessage{Timestamp: now, Protocol: ProtocolSMS, ParticipantHashes: []string{"aa"}}
+	mmsMsg := &SeenMessage{Timestamp: now, Protocol: ProtocolMMS, ParticipantHashes: []string{"aa"}}
+	mmsEvt := sms(DirIn, now, "aa")
+	mmsEvt.Kind = ProtocolMMS
+	assert.False(t, Matches(sms(DirIn, now, "aa"), mmsMsg), "an MMS isn't the SMS row")
+	assert.False(t, Matches(mmsEvt, smsMsg), "an SMS isn't the MMS row")
+	assert.True(t, Matches(mmsEvt, mmsMsg))
+
+	out := &SeenMessage{Timestamp: now, Outgoing: true, Protocol: ProtocolSMS, ParticipantHashes: []string{"aa"}, Sub: 2}
+	evt := sms(DirOut, now, "aa") // sub 1
+	assert.False(t, Matches(evt, out), "sent from another SIM")
+	evt.Sub = 2
+	assert.True(t, Matches(evt, out))
+	evt.Sub = -1
+	assert.True(t, Matches(evt, out), "unknown subscription")
+	out.Sub = 0
+	evt.Sub = 1
+	assert.True(t, Matches(evt, out), "Google didn't name the SIM")
+}
+
+// An outgoing SMS goes out as pending and then as complete: one row, one Google message.
+func TestMatcherRowStatusUpdates(t *testing.T) {
+	now := time.Now()
+	m := NewMatcher()
+	pendingEvt := sms(DirOut, now, "aa")
+	pendingEvt.Status = SMSStatusPending
+	isPending, _ := m.AddSMS(pendingEvt, now)
+	assert.True(t, isPending)
+	completeEvt := sms(DirOut, now, "aa")
+	isPending, _ = m.AddSMS(completeEvt, now.Add(time.Second))
+	assert.True(t, isPending, "the update replaces the pending row")
+	assert.Equal(t, 1, m.PendingCount())
+	assert.Same(t, completeEvt, m.AddSeen(&SeenMessage{MessageID: "o1", Timestamp: now, Outgoing: true, Protocol: ProtocolSMS, ParticipantHashes: []string{"aa"}}, now.Add(2*time.Second)))
+	assert.Equal(t, 0, m.PendingCount())
+
+	// A late status update of the matched row is neither pending nor missed
+	failedEvt := sms(DirOut, now, "aa")
+	failedEvt.Status = SMSStatusFailed
+	isPending, matched := m.AddSMS(failedEvt, now.Add(3*time.Second))
+	assert.False(t, isPending)
+	assert.Nil(t, matched)
+	assert.Empty(t, m.TakeMissed(now.Add(time.Hour)))
+
+	// The same when the Google message came first
+	m.AddSeen(&SeenMessage{MessageID: "o2", Timestamp: now, Outgoing: true, Protocol: ProtocolSMS, ParticipantHashes: []string{"bb"}}, now)
+	pendingEvt = sms(DirOut, now, "bb")
+	pendingEvt.Status = SMSStatusPending
+	_, matched = m.AddSMS(pendingEvt, now)
+	assert.NotNil(t, matched)
+	isPending, matched = m.AddSMS(sms(DirOut, now, "bb"), now.Add(time.Second))
+	assert.False(t, isPending)
+	assert.Nil(t, matched)
+	assert.Empty(t, m.TakeMissed(now.Add(time.Hour)))
+}
+
+// A recent MMS from a contact must not stand in for a missed SMS from them.
+func TestMatcherMMSDoesNotConsumeSMS(t *testing.T) {
+	now := time.Now()
+	m := NewMatcher()
+	m.AddSeen(&SeenMessage{MessageID: "mms1", Timestamp: now, Protocol: ProtocolMMS, ParticipantHashes: []string{"aa"}}, now)
+	isPending, matched := m.AddSMS(sms(DirIn, now, "aa"), now)
+	assert.True(t, isPending)
+	assert.Nil(t, matched)
+	missed := m.TakeMissed(now.Add(MissedAfter))
+	require.Len(t, missed, 1)
+	assert.Equal(t, ProtocolSMS, missed[0].Kind)
+	// A missed row reported once isn't reported again for a later status update
+	isPending, _ = m.AddSMS(sms(DirIn, now, "aa"), now.Add(MissedAfter+time.Second))
+	assert.False(t, isPending)
+}
+
+func TestRowKey(t *testing.T) {
+	a := sms(DirOut, time.UnixMilli(1000), "bb", "aa")
+	b := sms(DirOut, time.UnixMilli(1000), "aa", "bb")
+	b.Status = SMSStatusPending
+	b.Sub = 3
+	assert.Equal(t, RowKey(a), RowKey(b), "status, SIM and address order don't change the row")
+	c := sms(DirOut, time.UnixMilli(1001), "aa", "bb")
+	assert.NotEqual(t, RowKey(a), RowKey(c))
+	c.At = 1000
+	c.Kind = ProtocolMMS
+	assert.NotEqual(t, RowKey(a), RowKey(c))
 }
 
 func TestMatcherPrunesSeen(t *testing.T) {

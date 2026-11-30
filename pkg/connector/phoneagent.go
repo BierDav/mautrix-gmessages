@@ -222,6 +222,12 @@ func (gc *GMClient) recordSeenMessage(ctx context.Context, msg *gmproto.Message)
 		Protocol:          messageProtocol(msg.GetType()),
 		ParticipantHashes: gc.conversationHashes(msg.GetConversationID()),
 	}
+	if seen.Outgoing {
+		// Outgoing messages name the SIM they went out from
+		if entry := findSIM(gc.simList(), msg.GetParticipantID()); entry != nil && entry.Agent != nil {
+			seen.Sub = entry.Agent.Sub
+		}
+	}
 	if evt := agent.AddSeen(seen); evt != nil {
 		gc.onSMSMatched(ctx, evt, seen)
 	}
