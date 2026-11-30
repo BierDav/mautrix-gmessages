@@ -15,8 +15,18 @@ device_meta:
     # Valid types: WEB, TABLET, PWA
     type: TABLET
 # Should the bridge aggressively set itself as the active device if the user opens Google Messages in a browser?
-# If this is disabled, the user must manually use the `set-active` command to reactivate the bridge.
+# Without this or auto_reactivate, the user must use the `set-active` command to reactivate the bridge.
 aggressive_reconnect: false
+# Should the bridge make itself the active device again on its own after Google Messages was opened in
+# another browser (or another bridge instance took over)?
+# NOTE: this includes your own browser. If you open messages.google.com yourself while this is on, the
+# bridge takes the session back from your browser after 30 seconds (5 with aggressive_reconnect), and your
+# browser is told that Messages is in use elsewhere. Turn it off if you use Google Messages for web
+# yourself, and use the `set-active` command to reconnect the bridge instead.
+# Each attempt waits twice as long as the one before (up to an hour). The count starts over only after the
+# bridge stayed active for an hour; after 8 attempts in a row (including failed ones) it stops and waits for
+# `set-active`, so that two bridge instances can't keep taking the session from each other.
+auto_reactivate: true
 # Number of chats to sync when connecting to Google Messages.
 initial_chat_sync_count: 25
 # Interval at which to ping the phone to check if it's still connected.

@@ -39,6 +39,7 @@ type Config struct {
 	DisplaynameTemplate      string           `yaml:"displayname_template"`
 	DeviceMeta               DeviceMetaConfig `yaml:"device_meta"`
 	AggressiveReconnect      bool             `yaml:"aggressive_reconnect"`
+	AutoReactivate           bool             `yaml:"auto_reactivate"`
 	InitialChatSyncCount     int              `yaml:"initial_chat_sync_count"`
 	DeterministicIDPrefix    bool             `yaml:"deterministic_id_prefix"`
 	PingInterval             time.Duration    `yaml:"ping_interval"`
@@ -90,6 +91,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "device_meta", "browser")
 	helper.Copy(up.Str, "device_meta", "type")
 	helper.Copy(up.Bool, "aggressive_reconnect")
+	helper.Copy(up.Bool, "auto_reactivate")
 	helper.Copy(up.Int, "initial_chat_sync_count")
 	helper.Copy(up.Str|up.Int, "ping_interval")
 	helper.Copy(up.Int, "alert_timeout_count")

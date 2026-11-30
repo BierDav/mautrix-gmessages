@@ -80,6 +80,8 @@ type GMClient struct {
 	pushStreamGen          atomic.Uint64
 	pushStreamStart        atomic.Int64
 	avatarFetchTimedOutAt  atomic.Int64
+	sessionSave            sessionSaver
+	reactivate             reactivator
 
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]
 	chatInfoFetchFailed  *exsync.Map[string, time.Time]
@@ -151,6 +153,7 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 }
 
 func (gc *GMClient) Connect(ctx context.Context) {
+	gc.sessionSave.start()
 	gc.resetPushStream()
 	go gc.handleMessageQueue(ctx)
 	if gc.Client == nil {
@@ -195,15 +198,12 @@ func (gc *GMClient) Connect(ctx context.Context) {
 		})
 		return*/
 	} else if gc.Meta.Session.IsGoogleAccount() && gc.Client.Config.GetDeviceInfo().GetEmail() == "" {
-		zerolog.Ctx(ctx).Error().Msg("No email in config, invalidating session")
-		go gc.invalidateSession(ctx, status.BridgeState{
-			StateEvent: status.StateBadCredentials,
-			Error:      GMLoggedOutNoEmailInConfig,
-			UserAction: status.UserActionRelogin,
-		}, false, true)
-		return
+		// Don't drop the cookies over one config response: ConnectWithAuthRecovery confirms the session with
+		// the bounded auth recovery first, and the session is invalidated (GMLoggedOutNoEmailInConfig) only
+		// if the email doesn't come back.
+		zerolog.Ctx(ctx).Warn().Msg("No email in config, confirming the session before invalidating it")
 	}
-	err = gc.Client.Connect(ctx)
+	err = gc.Client.ConnectWithAuthRecovery(ctx)
 	if err != nil && !gc.invalidateSessionIfCredentialError(ctx, err) {
 		gc.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateUnknownError,
@@ -244,6 +244,8 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 }
 
 func (gc *GMClient) Disconnect() {
+	gc.stopSessionSave()
+	gc.reactivate.stop()
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
 	gc.batteryLow = false

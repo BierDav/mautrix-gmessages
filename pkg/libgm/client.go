@@ -47,34 +47,41 @@ type AuthData struct {
 	DestPhoneID uint64    `json:"dest_phone_id,omitempty"`
 	PairingID   uuid.UUID `json:"pairing_id,omitempty"`
 
-	Cookies     map[string]string `json:"cookies,omitempty"`
-	CookiesLock sync.RWMutex      `json:"-"`
+	Cookies map[string]string `json:"cookies,omitempty"`
+
+	// lock guards every field above once the auth data is in use by a client. Code that changes a field
+	// while a client may be running (token refreshes, cookie updates, clearing the pairing) holds it for
+	// writing, and serializing (MarshalJSON, which is how the bridge saves the login) holds it for reading,
+	// so a save never sees a half-updated session.
+	lock sync.RWMutex
 }
 
 type marshalableAuthData AuthData
 
 func (ad *AuthData) MarshalJSON() ([]byte, error) {
-	ad.CookiesLock.RLock()
-	defer ad.CookiesLock.RUnlock()
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
 	return json.Marshal((*marshalableAuthData)(ad))
 }
 
 func (ad *AuthData) SetCookies(cookies map[string]string) {
-	ad.CookiesLock.Lock()
+	ad.lock.Lock()
 	ad.Cookies = cookies
-	ad.CookiesLock.Unlock()
+	ad.lock.Unlock()
 }
 
 func (ad *AuthData) CopyForRepair() *AuthData {
 	newAD := NewAuthData()
-	ad.CookiesLock.RLock()
+	ad.lock.RLock()
 	newAD.Cookies = maps.Clone(ad.Cookies)
-	ad.CookiesLock.RUnlock()
 	newAD.DestPhoneID = ad.DestPhoneID
+	ad.lock.RUnlock()
 	return newAD
 }
 
 func (ad *AuthData) ClearPairing() {
+	ad.lock.Lock()
+	defer ad.lock.Unlock()
 	ad.Browser = nil
 	ad.Mobile = nil
 	ad.TachyonAuthToken = nil
@@ -84,9 +91,48 @@ func (ad *AuthData) ClearPairing() {
 	ad.PairingID = uuid.Nil
 }
 
+// HasPairing reports whether the auth data holds a complete pairing (a tachyon token, a pairing ID and the
+// paired phone), which a login with new cookies can reuse.
+func (ad *AuthData) HasPairing() bool {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.TachyonAuthToken != nil && ad.PairingID != uuid.Nil && ad.Mobile != nil
+}
+
+// tachyonToken returns the current tachyon auth token.
+func (ad *AuthData) tachyonToken() []byte {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.TachyonAuthToken
+}
+
+// devices returns the paired browser and phone.
+func (ad *AuthData) devices() (browser, mobile *gmproto.Device) {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.Browser, ad.Mobile
+}
+
+func (ad *AuthData) browserDevice() *gmproto.Device {
+	browser, _ := ad.devices()
+	return browser
+}
+
+func (ad *AuthData) mobileDevice() *gmproto.Device {
+	_, mobile := ad.devices()
+	return mobile
+}
+
+// tachyonState returns what a token refresh needs, read at once.
+func (ad *AuthData) tachyonState() (browser *gmproto.Device, token []byte, expiry time.Time) {
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
+	return ad.Browser, ad.TachyonAuthToken, ad.TachyonExpiry
+}
+
 func (ad *AuthData) AddCookiesToRequest(req *http.Request) {
-	ad.CookiesLock.RLock()
-	defer ad.CookiesLock.RUnlock()
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
 	if ad.Cookies == nil {
 		return
 	}
@@ -99,15 +145,30 @@ func (ad *AuthData) AddCookiesToRequest(req *http.Request) {
 	}
 }
 
-func (ad *AuthData) UpdateCookiesFromResponse(resp *http.Response) {
-	ad.CookiesLock.Lock()
-	defer ad.CookiesLock.Unlock()
+// UpdateCookiesFromResponse merges the cookies the response sets into the auth data and returns the names
+// of the cookies whose value changed. Cookies being deleted or set to an empty value are ignored, so that
+// a response can't take away a cookie the session needs.
+func (ad *AuthData) UpdateCookiesFromResponse(resp *http.Response) (changed []string) {
+	ad.lock.Lock()
+	defer ad.lock.Unlock()
+	return ad.updateCookiesFromResponseLocked(resp)
+}
+
+func (ad *AuthData) updateCookiesFromResponseLocked(resp *http.Response) (changed []string) {
 	if ad.Cookies == nil {
-		return
+		return nil
 	}
+	now := time.Now()
 	for _, cookie := range resp.Cookies() {
-		ad.Cookies[cookie.Name] = cookie.Value
+		if cookie.Value == "" || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && cookie.Expires.Before(now)) {
+			continue
+		}
+		if ad.Cookies[cookie.Name] != cookie.Value {
+			ad.Cookies[cookie.Name] = cookie.Value
+			changed = append(changed, cookie.Name)
+		}
 	}
+	return changed
 }
 
 func (ad *AuthData) HasCookies() bool {
@@ -116,8 +177,8 @@ func (ad *AuthData) HasCookies() bool {
 	} else if !ad.IsGoogleAccount() {
 		return true
 	}
-	ad.CookiesLock.RLock()
-	defer ad.CookiesLock.RUnlock()
+	ad.lock.RLock()
+	defer ad.lock.RUnlock()
 	return ad.Cookies != nil
 }
 
@@ -151,10 +212,10 @@ type Client struct {
 	sessionHandler *SessionHandler
 
 	longPollingConn atomic.Pointer[io.ReadCloser]
-	listenID        int
+	listenID        atomic.Int64
 	skipCount       int
 	hmacFailures    atomic.Int32
-	disconnecting   bool
+	disconnecting   atomic.Bool
 
 	pingInterval             time.Duration
 	alertTimeoutCount        int
@@ -170,6 +231,23 @@ type Client struct {
 	recentUpdatesPtr int
 
 	conversationsFetchedOnce bool
+
+	// authFailures is the auth recovery state of the current session. It's reset on every connect and
+	// disconnect, so a session that gave up doesn't take its spent budget into a new login.
+	authFailures authFailureTracker
+	// authRefreshSem serializes credential refreshes after a rejection. It's a channel rather than a mutex
+	// so that waiting for it respects the caller's context. It guards lastAuthRefresh*.
+	authRefreshSem        chan struct{}
+	lastAuthRefresh       time.Time
+	lastAuthRefreshResult authRefreshResult
+	// lastAuthRefreshEpoch is the authFailures epoch of lastAuthRefreshResult, which is only shared within it.
+	lastAuthRefreshEpoch uint64
+
+	// sessionGen changes when the client is disconnected. Credentials that a request brings back (a refreshed
+	// token, new cookies) are only stored, and the events about them only sent, if the generation is still
+	// the one the request started in, so a request that was in flight when the session was logged out or
+	// invalidated can't bring the old credentials back. It's changed with AuthData.lock held.
+	sessionGen atomic.Uint64
 
 	GaiaHackyDeviceSwitcher int
 
@@ -204,6 +282,7 @@ func NewClient(authData *AuthData, pk *PushKeys, logger zerolog.Logger, httpSett
 		lphttp: httpSettings.WithGlobalTimeout(30 * time.Minute).Compile(),
 
 		pingShortCircuit:         make(chan struct{}),
+		authRefreshSem:           make(chan struct{}, 1),
 		pingInterval:             1 * time.Minute,
 		alertTimeoutCount:        4,
 		dataReceiveCheckInterval: DefaultBugleDefaultCheckInterval,
@@ -220,6 +299,10 @@ func (c *Client) CurrentSessionID() string {
 }
 
 var ErrClientIsNil = errors.New("client is nil")
+
+// ErrClientDisconnected is returned by a credential refresh that finished after the client was disconnected.
+// Its result was discarded.
+var ErrClientDisconnected = errors.New("client was disconnected")
 
 func (c *Client) getSessionHandler() *SessionHandler {
 	if c == nil {
@@ -260,9 +343,11 @@ func (c *Client) SetDataReceiveCheckInterval(interval time.Duration) {
 func (c *Client) checkLoggedIn() error {
 	if c == nil {
 		return ErrClientIsNil
-	} else if c.AuthData.TachyonAuthToken == nil {
+	}
+	browser, token, _ := c.AuthData.tachyonState()
+	if token == nil {
 		return fmt.Errorf("no auth token")
-	} else if c.AuthData.Browser == nil {
+	} else if browser == nil {
 		return fmt.Errorf("not logged in")
 	}
 	return nil
@@ -284,6 +369,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
+	c.authFailures.resetSession(false)
 
 	// Refresh the auth token here rather than leaving it to the long polling loop, so that
 	// callers connecting for the first time (i.e. right after logging in) find out about
@@ -294,6 +380,31 @@ func (c *Client) Connect(ctx context.Context) error {
 			return fmt.Errorf("failed to refresh auth token: %w", err)
 		}
 		c.Logger.Warn().Err(err).Msg("Transient error refreshing auth token on connect, will retry in long polling loop")
+	}
+	c.startLongPolling(ctx)
+	return nil
+}
+
+// ConnectWithAuthRecovery connects an existing session like Connect, but a token refresh that Google rejects
+// doesn't fail the call: the long polling loop retries it with the same bounded recovery it uses for rejected
+// polling requests, and sends ListenFatalError only if Google keeps rejecting the credentials. Use Connect
+// right after logging in, where bad credentials should fail synchronously.
+//
+// If the config fetched before (FetchConfig) has no account email for a Google account session, which is what
+// signed-out cookies look like, the long polling loop first confirms the session with the same bounded
+// recovery, and sends a ListenFatalError wrapping ErrAuthRecoveryExhausted and ErrNoEmailInConfig if the
+// email doesn't come back.
+func (c *Client) ConnectWithAuthRecovery(ctx context.Context) error {
+	if err := c.checkLoggedIn(); err != nil {
+		return err
+	}
+	noEmail := c.AuthData.IsGoogleAccount() && c.Config != nil && c.Config.GetDeviceInfo().GetEmail() == ""
+	c.authFailures.resetSession(noEmail)
+	err := c.refreshAuthTokenOpts(ctx, nil, false)
+	if errors.Is(err, events.ErrRequestedEntityNotFound) {
+		return fmt.Errorf("failed to refresh auth token: %w", err)
+	} else if err != nil {
+		c.Logger.Warn().Err(err).Msg("Error refreshing auth token on connect, will retry in long polling loop")
 	}
 	c.startLongPolling(ctx)
 	return nil
@@ -377,7 +488,9 @@ func (c *Client) Disconnect() {
 	if c == nil {
 		return
 	}
+	c.endSessionGen()
 	c.closeLongPolling()
+	c.authFailures.resetSession(false)
 	c.sessionHandler.stopAckInterval()
 	// Fail any requests that are still waiting for a response from the phone:
 	// the responses are delivered over the long polling connection, so they can
@@ -392,7 +505,11 @@ func (c *Client) IsConnected() bool {
 }
 
 func (c *Client) IsLoggedIn() bool {
-	return c != nil && c.AuthData != nil && c.AuthData.Browser != nil && c.AuthData.HasCookies()
+	if c == nil || c.AuthData == nil {
+		return false
+	}
+	browser, _ := c.AuthData.devices()
+	return browser != nil && c.AuthData.HasCookies()
 }
 
 func (c *Client) Reconnect(ctx context.Context) error {
@@ -408,6 +525,30 @@ func (c *Client) Reconnect(ctx context.Context) error {
 	return nil
 }
 
+// endSessionGen starts a new session generation, so that requests started before it can no longer change
+// the credentials.
+func (c *Client) endSessionGen() {
+	if c.AuthData == nil {
+		c.sessionGen.Add(1)
+		return
+	}
+	c.AuthData.lock.Lock()
+	c.sessionGen.Add(1)
+	c.AuthData.lock.Unlock()
+}
+
+// mutateAuthData calls fn with the auth data locked for writing, unless the client was disconnected after
+// gen was read. It returns whether fn was called.
+func (c *Client) mutateAuthData(gen uint64, fn func(ad *AuthData)) bool {
+	c.AuthData.lock.Lock()
+	defer c.AuthData.lock.Unlock()
+	if c.sessionGen.Load() != gen {
+		return false
+	}
+	fn(c.AuthData)
+	return true
+}
+
 func (c *Client) triggerEvent(evt any) {
 	if c.evHandler != nil {
 		c.evHandler(evt)
@@ -415,14 +556,17 @@ func (c *Client) triggerEvent(evt any) {
 }
 
 func (c *Client) FetchConfig(ctx context.Context) error {
+	gen := c.sessionGen.Load()
 	config, err := c.fetchConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to fetch config: %w", err)
 	}
 	if deviceID := config.GetDeviceInfo().GetDeviceID(); deviceID != "" && c.AuthData != nil {
-		c.AuthData.SessionID, err = uuid.Parse(deviceID)
+		sessionID, err := uuid.Parse(deviceID)
 		if err != nil {
 			c.Logger.Err(err).Str("device_id", deviceID).Msg("Failed to parse device ID")
+		} else {
+			c.mutateAuthData(gen, func(ad *AuthData) { ad.SessionID = sessionID })
 		}
 	}
 	c.Config = config
@@ -443,9 +587,10 @@ func (c *Client) fetchConfig(ctx context.Context) (*gmproto.Config, error) {
 	req.Header.Del("origin")
 	c.AuthData.AddCookiesToRequest(req)
 
+	gen := c.sessionGen.Load()
 	resp, err := c.http.Do(req)
 	if resp != nil {
-		c.AuthData.UpdateCookiesFromResponse(resp)
+		c.updateCookiesFromResponse(gen, resp)
 	}
 	config, err := typedHTTPResponse[*gmproto.Config](resp, err)
 	if err != nil {
@@ -472,18 +617,27 @@ func (c *Client) diffVersionFormat(curr *gmproto.ConfigVersion, latest *gmproto.
 	return fmt.Sprintf("%d.%d.%d -> %d.%d.%d", curr.Year, curr.Month, curr.Day, latest.Year, latest.Month, latest.Day)
 }
 
-func (c *Client) updateTachyonAuthToken(data *gmproto.TokenData) {
-	c.AuthData.TachyonAuthToken = data.GetTachyonAuthToken()
+// updateTachyonAuthToken stores a new tachyon token unless the client was disconnected after gen was read.
+// It returns whether the token was stored.
+func (c *Client) updateTachyonAuthToken(gen uint64, data *gmproto.TokenData) bool {
 	validForDuration := time.Duration(data.GetTTL()) * time.Microsecond
 	if validForDuration == 0 {
 		validForDuration = 24 * time.Hour
 	}
-	c.AuthData.TachyonExpiry = time.Now().UTC().Add(validForDuration)
-	c.AuthData.TachyonTTL = validForDuration.Microseconds()
+	expiry := time.Now().UTC().Add(validForDuration)
+	if !c.mutateAuthData(gen, func(ad *AuthData) {
+		ad.TachyonAuthToken = data.GetTachyonAuthToken()
+		ad.TachyonExpiry = expiry
+		ad.TachyonTTL = validForDuration.Microseconds()
+	}) {
+		c.Logger.Debug().Msg("Client was disconnected while refreshing the tachyon token, discarding the new token")
+		return false
+	}
 	c.Logger.Debug().
-		Time("tachyon_expiry", c.AuthData.TachyonExpiry).
+		Time("tachyon_expiry", expiry).
 		Int64("valid_for", data.GetTTL()).
 		Msg("Updated tachyon token")
+	return true
 }
 
 type PushKeys struct {
@@ -526,7 +680,14 @@ func isFatalRefreshError(err error) bool {
 }
 
 func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
-	if c.AuthData.Browser == nil || (time.Until(c.AuthData.TachyonExpiry) > RefreshTachyonBuffer && pushKeyOverride == nil) {
+	return c.refreshAuthTokenOpts(c.Logger.WithContext(context.TODO()), pushKeyOverride, false)
+}
+
+// refreshAuthTokenOpts refreshes the tachyon token if it expires soon, if push keys are given, or if force is set.
+func (c *Client) refreshAuthTokenOpts(ctx context.Context, pushKeyOverride *PushKeys, force bool) error {
+	gen := c.sessionGen.Load()
+	browser, token, expiry := c.AuthData.tachyonState()
+	if browser == nil || (time.Until(expiry) > RefreshTachyonBuffer && pushKeyOverride == nil && !force) {
 		return nil
 	}
 	jwk := c.AuthData.RefreshKey
@@ -560,19 +721,19 @@ func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
 		}
 	}
 	c.Logger.Debug().
-		Time("tachyon_expiry", c.AuthData.TachyonExpiry).
-		Bool("force_refresh", pushKeyOverride != nil).
+		Time("tachyon_expiry", expiry).
+		Bool("force_refresh", pushKeyOverride != nil || force).
 		Bool("include_push_keys", moreParams.GetPushReg() != nil).
 		Msg("Refreshing auth token")
 
 	payload := &gmproto.RegisterRefreshRequest{
 		MessageAuth: &gmproto.AuthMessage{
 			RequestID:        requestID,
-			TachyonAuthToken: c.AuthData.TachyonAuthToken,
+			TachyonAuthToken: token,
 			Network:          c.AuthData.AuthNetwork(),
 			ConfigVersion:    util.ConfigMessage,
 		},
-		CurrBrowserDevice: c.AuthData.Browser,
+		CurrBrowserDevice: browser,
 		UnixTimestamp:     timestamp,
 		Signature:         sig,
 		Parameters: &gmproto.RegisterRefreshRequest_Parameters{
@@ -583,7 +744,7 @@ func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
 	}
 
 	resp, err := typedHTTPResponse[*gmproto.RegisterRefreshResponse](
-		c.makeProtobufHTTPRequest(util.RegisterRefreshURL, payload, ContentTypePBLite),
+		c.makeProtobufHTTPRequestContext(ctx, util.RegisterRefreshURL, payload, ContentTypePBLite, false),
 	)
 	if err != nil {
 		return err
@@ -593,7 +754,9 @@ func (c *Client) refreshAuthToken(pushKeyOverride *PushKeys) error {
 		return fmt.Errorf("no tachyon auth token in refresh response")
 	}
 
-	c.updateTachyonAuthToken(resp.GetTokenData())
+	if !c.updateTachyonAuthToken(gen, resp.GetTokenData()) {
+		return ErrClientDisconnected
+	}
 	c.triggerEvent(&events.AuthTokenRefreshed{})
 	return nil
 }

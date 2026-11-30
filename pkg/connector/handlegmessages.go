@@ -82,7 +82,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		gc.longPollingError = evt.Error
 		gc.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateTransientDisconnect,
-			Error:      GMListenError,
+			Error:      listenErrorCode(evt.Error),
 			Info:       map[string]any{"go_error": evt.Error.Error()},
 		})
 	case *events.ListenRecovered:
@@ -145,12 +145,9 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		}()
 		//go gc.sendMarkdownBridgeAlert(ctx, true, "Unpaired from Google Messages. Log in again to continue using the bridge.")
 	case *events.AuthTokenRefreshed:
-		go func() {
-			err := gc.UserLogin.Save(ctx)
-			if err != nil {
-				log.Err(err).Msg("Failed to update session in database")
-			}
-		}()
+		go gc.saveSessionNow(ctx, "auth token refreshed")
+	case *events.CookiesUpdated:
+		gc.scheduleSessionSave("cookies updated")
 	case *gmproto.Conversation:
 		gc.chatInfoCache.Set(evt.ConversationID, evt)
 		if gc.noDataReceivedRecently {
@@ -402,7 +399,9 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 		return
 	}
 	if becameInactive {
-		if gc.Main.Config.AggressiveReconnect {
+		if gc.Main.Config.AutoReactivate {
+			gc.scheduleReactivate()
+		} else if gc.Main.Config.AggressiveReconnect {
 			go gc.aggressiveSetActive()
 		} /* else {
 			go gc.sendMarkdownBridgeAlert(ctx, true, "Google Messages was opened in another browser. Use `set-active` to reconnect the bridge.")
@@ -490,6 +489,9 @@ func (gc *GMClient) invalidateSessionIfCredentialError(ctx context.Context, err 
 	}
 	var httpErr events.HTTPError
 	switch {
+	case errors.Is(err, libgm.ErrAuthRecoveryExhausted):
+		state.Error = authRecoveryExhaustedCode(err, gc.Meta.Session.IsGoogleAccount())
+		go gc.invalidateSession(ctx, state, false, true)
 	case errors.Is(err, events.ErrRequestedEntityNotFound):
 		state.Error = GMUnpaired404
 		go gc.invalidateSession(ctx, state, true, false)
@@ -520,6 +522,8 @@ func isWorkspaceEmail(email string) bool {
 }
 
 func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeState, deletePairing, deleteCookies bool) {
+	// Disconnect first, so that a request still in flight can't bring back the credentials dropped below.
+	gc.Disconnect()
 	if deletePairing && deleteCookies {
 		gc.Meta.Session = nil
 	} else if deletePairing {
@@ -533,7 +537,6 @@ func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeSt
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to save user login after invalidating session")
 	}
-	gc.Disconnect()
 	if deletePairing {
 		gc.Client = nil
 	}
