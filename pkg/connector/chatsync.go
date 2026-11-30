@@ -524,8 +524,17 @@ func (gc *GMClient) bumpDMLastMessageTime(ctx context.Context, convID string, ts
 	return nil
 }
 
+// dmDedupKey is the key DMs are deduplicated by: the other party's number, plus the SIM of the
+// conversation if the phone keeps one thread per SIM (split_dms_by_sim).
+func dmDedupKey(phoneNumber, simID string, splitBySIM bool) string {
+	if phoneNumber == "" || !splitBySIM || simID == "" {
+		return phoneNumber
+	}
+	return phoneNumber + "|sim:" + simID
+}
+
 func (gc *GMClient) deduplicateDM(ctx context.Context, evt *gmproto.Conversation) error {
-	phoneNumber := getOtherUserPhone(evt)
+	phoneNumber := dmDedupKey(getOtherUserPhone(evt), evt.GetDefaultOutgoingID(), gc.Main.Config.SplitDMsBySIM)
 	if phoneNumber == "" {
 		return nil
 	}
