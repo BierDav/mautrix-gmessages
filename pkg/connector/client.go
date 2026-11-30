@@ -76,6 +76,7 @@ type GMClient struct {
 	phoneHasNoSIM          atomic.Bool
 	stallRecoveryRunning   atomic.Bool
 	phoneCheckRunning      atomic.Bool
+	simRefreshedOnce       atomic.Bool
 	lastConversationList   atomic.Int64
 	pushStreamGen          atomic.Uint64
 	pushStreamStart        atomic.Int64
@@ -83,6 +84,18 @@ type GMClient struct {
 	sessionSave            sessionSaver
 	reactivate             reactivator
 
+	// portalSIMLock guards the SIM fields of portal metadata (see portalSIMState).
+	portalSIMLock sync.Mutex
+	// simRefreshLock guards the state of the room SIM refresh (see onSIMsChanged).
+	simRefreshLock    sync.Mutex
+	simRefreshPending bool
+	simRefreshRunning bool
+	simRefreshCtx     context.Context
+	simRefreshCancel  context.CancelFunc
+	// simRefreshFunc replaces refreshAllPortalSIMs in tests.
+	simRefreshFunc func(ctx context.Context)
+
+	simMismatchNoticed   *exsync.Set[string]
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]
 	chatInfoFetchFailed  *exsync.Map[string, time.Time]
 	conversationMeta     map[string]*conversationMeta
@@ -124,6 +137,7 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 		fullMediaRequests:   exsync.NewSet[fullMediaRequestKey](),
 		conversationMeta:    make(map[string]*conversationMeta),
 		chatInfoCache:       exsync.NewMap[string, *gmproto.Conversation](),
+		simMismatchNoticed:  exsync.NewSet[string](),
 		chatInfoFetchFailed: exsync.NewMap[string, time.Time](),
 		pendingSends:        make(map[networkid.TransactionID]pendingSend),
 		dmsByPhone:          make(map[string]*gmdb.DirectConversation),
@@ -246,6 +260,7 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 func (gc *GMClient) Disconnect() {
 	gc.stopSessionSave()
 	gc.reactivate.stop()
+	gc.stopSIMRefresh()
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
 	gc.batteryLow = false
@@ -304,5 +319,5 @@ func (gc *GMClient) IsThisUser(ctx context.Context, userID networkid.UserID) boo
 }
 
 func (gc *GMClient) GetSIM(portal *bridgev2.Portal) *gmproto.SIMCard {
-	return gc.Meta.GetSIM(portal.Metadata.(*PortalMetadata).OutgoingID)
+	return gc.selectPortalSIM(portal.Metadata.(*PortalMetadata)).Card()
 }

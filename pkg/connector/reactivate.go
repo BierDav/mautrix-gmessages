@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 )
@@ -284,10 +283,4 @@ func fnSetActive(ce *commands.Event) {
 		return
 	}
 	ce.Reply("Asked Google Messages to make the bridge the active session again")
-}
-
-func (gc *GMConnector) registerCommands(br *bridgev2.Bridge) {
-	if proc, ok := br.Commands.(*commands.Processor); ok {
-		proc.AddHandlers(cmdSetActive)
-	}
 }

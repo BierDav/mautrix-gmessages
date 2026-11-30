@@ -28,7 +28,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -199,6 +198,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 			// There's an extra layer of queueing because QueueRemoteEvent calls some methods on MessageEvent,
 			// which may need to fetch conversations from the phone (to get the stable ID).
 			gc.trackQueuedMessage(evt.GetConversationID(), evt.GetMessageID(), evt.GetTimestamp())
+			gc.recordSeenMessage(ctx, evt.Message)
 			select {
 			case gc.messageQueue <- evt:
 			default:
@@ -453,14 +453,17 @@ func mergeSettings(old UserSettings, settings *gmproto.Settings) UserSettings {
 }
 
 func (gc *GMClient) handleSettings(ctx context.Context, settings *gmproto.Settings) {
-	gc.phoneHasNoSIM.Store(!slices.ContainsFunc(settings.SIMCards, func(sim *gmproto.SIMCard) bool {
-		return sim.GetSIMData().GetInt1() != -1
-	}))
+	// The same SIMs count as usable as when choosing the SIM to send from
+	gc.phoneHasNoSIM.Store(noUsableSIM(buildSIMList(settings.SIMCards, gc.agentSIMs())))
 	if settings.SIMCards == nil {
 		return
 	}
 	log := zerolog.Ctx(ctx)
 	changed := gc.Meta.SetSIMs(settings.SIMCards)
+	// Also refresh on the first settings after starting, as rooms may not show their SIM yet
+	if firstSettings := gc.simRefreshedOnce.CompareAndSwap(false, true); changed || firstSettings {
+		gc.onSIMsChanged(ctx)
+	}
 	newSettings := mergeSettings(gc.Meta.Settings, settings)
 	if !gc.Meta.Settings.Equal(newSettings) {
 		gc.Meta.Settings = newSettings
@@ -795,6 +798,9 @@ func (m *MessageUpdateEvent) ConvertEdit(ctx context.Context, portal *bridgev2.P
 type MessageEvent struct {
 	*libgm.WrappedMessage
 	g *GMClient
+	// recoveredLate is set for a message that Google Messages didn't deliver live and that is
+	// bridged after newer ones (see recoverMissedMessages): it gets a note with its original time.
+	recoveredLate bool
 }
 
 var (
@@ -872,8 +878,12 @@ func (m *MessageEvent) GetSender() bridgev2.EventSender {
 
 func (gc *GMClient) getEventSenderFromMessage(ctx context.Context, m *gmproto.Message) bridgev2.EventSender {
 	status := m.GetMessageStatus().GetStatus()
-	// Tombstone events should be sent by the bot
-	if status >= 200 && status < 300 {
+	// Tombstone events are sent by the bot, except the ones that are about something a participant did
+	if isTombstone(status) {
+		if info, ok := getTombstoneInfo(status); ok && info.FromParticipant && m.ParticipantID != "" &&
+			m.ParticipantID != "1" && !gc.Meta.IsSelfParticipantID(m.ParticipantID) {
+			return gc.makeEventSender(ctx, m.ConversationID, m.ParticipantID, false, true)
+		}
 		return bridgev2.EventSender{}
 	} else if status == gmproto.MessageStatusType_MESSAGE_DELETED && m.ParticipantID == "" {
 		return bridgev2.EventSender{}
@@ -1097,33 +1107,10 @@ func (gc *GMClient) addLinkPreviewImage(ctx context.Context, msg *gmproto.Messag
 	preview.ImageType = mxPreview.ImageType
 }
 
-func shouldIgnoreStatus(status gmproto.MessageStatusType, isDM bool) bool {
-	switch status {
-	case gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_TEXT,
-		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_RCS,
-		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS,
-		gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS_INFO,
-		gmproto.MessageStatusType_TOMBSTONE_ONE_ON_ONE_SMS_CREATED,
-		gmproto.MessageStatusType_TOMBSTONE_ONE_ON_ONE_RCS_CREATED,
-		gmproto.MessageStatusType_TOMBSTONE_ENCRYPTED_ONE_ON_ONE_RCS_CREATED,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_TEXT_TO_E2EE,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_TEXT,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_RCS_TO_E2EE,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PROTOCOL_SWITCH_E2EE_TO_RCS:
-		return isDM
-	case gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_ENCRYPTED_GROUP_CREATED,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_E2EE_TO_RCS,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_RCS_TO_E2EE,
-		gmproto.MessageStatusType_TOMBSTONE_RCS_GROUP_CREATED,
-		gmproto.MessageStatusType_TOMBSTONE_MMS_GROUP_CREATED,
-		gmproto.MessageStatusType_TOMBSTONE_SMS_BROADCAST_CREATED,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_PARTICIPANT_THEME_CHANGE,
-		gmproto.MessageStatusType_TOMBSTONE_SHOW_LINK_PREVIEWS,
-		gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_ACTIVE_SELF_IDENTITY_CHANGED:
-		return true
-	default:
-		return false
-	}
+// shouldIgnoreStatus says whether messages with the given status are stored without being bridged.
+// Only tombstones are ever ignored, as configured by bridge_tombstones.
+func shouldIgnoreStatus(mode TombstoneMode, status gmproto.MessageStatusType) bool {
+	return isTombstone(status) && !shouldBridgeTombstone(mode, status)
 }
 
 func downloadStatusRank(status gmproto.MessageStatusType) int {
@@ -1527,6 +1514,9 @@ func (m *MessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Port
 			rcsStatusChanged = true
 		}
 	}
+	if info, ok := getTombstoneInfo(m.GetMessageStatus().GetStatus()); ok && info.SIMChange {
+		go m.g.refreshConversationSIM(context.WithoutCancel(ctx), m.ConversationID)
+	}
 	if rcsStatusChanged {
 		err := portal.Save(ctx)
 		if err != nil {
@@ -1554,19 +1544,27 @@ func (m *MessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Port
 			return nil, fmt.Errorf("%w: not handling old message", bridgev2.ErrIgnoringRemoteEvent)
 		}
 	}
-	return m.g.ConvertGoogleMessage(ctx, portal, intent, m.WrappedMessage, true), nil
+	converted := m.g.ConvertGoogleMessage(ctx, portal, intent, m.WrappedMessage, true)
+	if m.recoveredLate && m.g.recoveredMessageDelayed(ctx, portal, m.Message) {
+		annotateDelayed(converted, m.GetTimestamp())
+	}
+	return converted, nil
 }
 
 func (gc *GMClient) ConvertGoogleMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m *libgm.WrappedMessage, allowMergeCaption bool) *bridgev2.ConvertedMessage {
 	log := zerolog.Ctx(ctx)
 	var cm bridgev2.ConvertedMessage
-	dontBridge := shouldIgnoreStatus(m.GetMessageStatus().GetStatus(), portal.RoomType == database.RoomTypeDM)
+	status := m.GetMessageStatus().GetStatus()
+	dontBridge := shouldIgnoreStatus(gc.Main.Config.BridgeTombstones, status)
 	if m.GetReplyMessage() != nil {
 		cm.ReplyTo = &networkid.MessageOptionalPartID{
 			MessageID: gc.MakeMessageID(m.GetReplyMessage().GetMessageID()),
 		}
 	}
 	textPart, _ := getTextPart(m.Message)
+	if isTombstone(status) {
+		textPart = gc.convertTombstone(ctx, m.Message, textPart)
+	}
 	if textPart != nil {
 		textPart.DontBridge = dontBridge
 		if !dontBridge && len(textPart.Content.BeeperLinkPreviews) > 0 {
@@ -1636,6 +1634,9 @@ func (gc *GMClient) ConvertGoogleMessage(ctx context.Context, portal *bridgev2.P
 		mergedMeta.GlobalPartCount = textMeta.GlobalPartCount
 		mergedMeta.TextHash = textMeta.TextHash
 		mergedMeta.HasLinkPreview = textMeta.HasLinkPreview
+	}
+	if len(cm.Parts) > 0 && !isTombstone(status) {
+		gc.addProtocolInfo(ctx, portal, m.Message, cm.Parts[0])
 	}
 	if m.Data != nil && base64.StdEncoding.EncodedLen(len(m.Data)) < 8192 && len(cm.Parts) > 0 {
 		extra := cm.Parts[0].Extra

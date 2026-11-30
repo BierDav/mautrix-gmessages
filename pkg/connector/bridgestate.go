@@ -103,6 +103,7 @@ func (gc *GMClient) FillBridgeState(state status.BridgeState) status.BridgeState
 	if state.Info == nil {
 		state.Info = make(map[string]any)
 	}
+	gc.fillPhoneAgentState(&state)
 	if state.StateEvent == status.StateConnected {
 		state.Info["sims"] = gc.Meta.GetSIMsForBridgeState()
 		state.Info["settings"] = gc.Meta.Settings
