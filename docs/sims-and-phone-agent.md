@@ -79,11 +79,19 @@ hasn't been seen on a real phone: Android's SMS threads are per recipient, and
 the one observed cancellation involved two threads on the same SIM. The option
 `split_dms_by_sim` (default off) keys DMs by number and conversation SIM.
 
-With it, a conversation moving to another SIM never merges rooms: it keeps
-its key when another conversation with the number is already on the new SIM
-(the key is only re-keyed when it's free), and a new conversation whose key
-belongs to a conversation that has since moved to another SIM gets no row
-instead of taking over that conversation's room.
+With it, a conversation moving to another SIM never re-IDs, merges or
+tombstones a room. Its row is re-keyed to the new SIM; when another
+conversation with the number already has that key, both keep their rows and
+rooms, and the moved one's key gets its portal ID appended
+(`<number>|sim:<id>|conv:<portal>`), so no row keeps the key of a SIM its
+conversation has left. A new conversation whose key belongs to a conversation
+that has since moved to another SIM gets no row instead of taking over that
+conversation's room. Whether a conversation has moved is decided from its
+conversation info if it's cached, else from the SIM saved in its portal
+(`outgoing_id`), so it holds after a restart, before the list sync has
+reached the conversation. A conversation that moved while the bridge wasn't
+running has neither yet: until it's synced, it looks like it's still on its
+earlier SIM.
 
 ## Conversation events (tombstones)
 
