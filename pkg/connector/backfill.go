@@ -123,7 +123,6 @@ func (gc *GMClient) FetchMessages(ctx context.Context, params bridgev2.FetchMess
 	}
 	var lastRawMsg *gmproto.Message
 	for i, msg := range resp.Messages {
-		gc.recordSeenMessage(ctx, msg)
 		msgTS := time.UnixMicro(msg.Timestamp)
 		log := zerolog.Ctx(ctx).With().Str("message_id", msg.MessageID).Time("message_ts", msgTS).Logger()
 		if !params.Forward && cursor != nil && msgTS.UnixMilli() >= cursor.LastItemTimestamp {
@@ -163,6 +162,9 @@ func (gc *GMClient) FetchMessages(ctx context.Context, params bridgev2.FetchMess
 		}
 		fetchResp.Messages = append(fetchResp.Messages, backfillMsg)
 		lastRawMsg = msg
+		// Only messages that are bridged count for missed-SMS detection: one skipped above (e.g.
+		// older than the anchor) may be exactly the one that's missing.
+		gc.recordSeenMessage(ctx, msg)
 	}
 	if len(fetchResp.Messages) == 0 {
 		return fetchResp, nil

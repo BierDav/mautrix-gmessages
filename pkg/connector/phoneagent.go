@@ -341,12 +341,21 @@ func (gc *GMClient) resyncMissedSMS(ctx context.Context, evt *phoneagent.SMSEven
 			continue
 		}
 		gc.chatInfoCache.Set(fresh.GetConversationID(), fresh)
-		log.Info().Str("conversation_id", fresh.GetConversationID()).Msg("Resyncing conversation of missed SMS")
-		gc.Main.br.QueueRemoteEvent(gc.UserLogin, &GMChatResync{
-			g:             gc,
-			Conv:          fresh,
-			AllowBackfill: true,
-		})
+		portal, err := gc.Main.br.GetExistingPortalByKey(ctx, gc.portalKeyForConv(fresh))
+		if err != nil {
+			log.Err(err).Str("conversation_id", fresh.GetConversationID()).Msg("Failed to get portal of missed SMS")
+			continue
+		} else if portal == nil || portal.MXID == "" {
+			// No room yet: a resync creates it and backfills
+			log.Info().Str("conversation_id", fresh.GetConversationID()).Msg("Resyncing conversation of missed SMS")
+			gc.Main.br.QueueRemoteEvent(gc.UserLogin, &GMChatResync{
+				g:             gc,
+				Conv:          fresh,
+				AllowBackfill: true,
+			})
+			continue
+		}
+		gc.recoverMissedMessages(ctx, portal, fresh.GetConversationID())
 	}
 }
 

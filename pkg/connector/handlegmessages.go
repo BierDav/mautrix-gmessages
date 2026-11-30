@@ -797,6 +797,9 @@ func (m *MessageUpdateEvent) ConvertEdit(ctx context.Context, portal *bridgev2.P
 type MessageEvent struct {
 	*libgm.WrappedMessage
 	g *GMClient
+	// recoveredLate is set for a message that Google Messages didn't deliver live and that is
+	// bridged after newer ones (see recoverMissedMessages): it gets a note with its original time.
+	recoveredLate bool
 }
 
 var (
@@ -1540,7 +1543,11 @@ func (m *MessageEvent) ConvertMessage(ctx context.Context, portal *bridgev2.Port
 			return nil, fmt.Errorf("%w: not handling old message", bridgev2.ErrIgnoringRemoteEvent)
 		}
 	}
-	return m.g.ConvertGoogleMessage(ctx, portal, intent, m.WrappedMessage, true), nil
+	converted := m.g.ConvertGoogleMessage(ctx, portal, intent, m.WrappedMessage, true)
+	if m.recoveredLate {
+		annotateDelayed(converted, m.GetTimestamp())
+	}
+	return converted, nil
 }
 
 func (gc *GMClient) ConvertGoogleMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, m *libgm.WrappedMessage, allowMergeCaption bool) *bridgev2.ConvertedMessage {
