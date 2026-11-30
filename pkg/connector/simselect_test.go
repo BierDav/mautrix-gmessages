@@ -91,15 +91,104 @@ func TestBuildSIMList(t *testing.T) {
 	assert.Empty(t, buildSIMList([]*gmproto.SIMCard{{}}, nil), "SIMs without participant ID are skipped")
 }
 
-func TestMatchAgentSIMAmbiguousCarrier(t *testing.T) {
-	entry := &simEntry{Carrier: "spusu"}
-	sims := []phoneagent.SIM{
-		agentSIM(1, true, "", "spusu", "One"),
-		agentSIM(2, true, "", "spusu", "Two"),
+func TestMatchAgentSIMsByCarrier(t *testing.T) {
+	one := func(sims ...phoneagent.SIM) *simEntry {
+		list := buildSIMList([]*gmproto.SIMCard{card("5", 1, "spusu", "", true)}, &phoneagent.SIMsEvent{SIMs: sims})
+		return list[0]
 	}
-	assert.Nil(t, matchAgentSIM(entry, sims), "two active profiles of one carrier")
-	sims[1].Active = false
-	assert.Equal(t, 1, matchAgentSIM(entry, sims).Sub, "prefers the only active one")
+	entry := one(agentSIM(1, true, "", "spusu", "One"), agentSIM(2, true, "", "spusu", "Two"))
+	assert.Nil(t, entry.Agent, "two active profiles of one carrier")
+	assert.False(t, entry.Uncertain, "both are active, so Google's SIM is active either way")
+	entry = one(agentSIM(1, true, "", "spusu", "One"), agentSIM(2, false, "", "spusu", "Two"))
+	assert.Equal(t, 1, entry.Agent.Sub, "prefers the only active one")
+
+	// A subscription matched by number isn't matched again by carrier
+	list := buildSIMList([]*gmproto.SIMCard{
+		card("5", 1, "spusu", "+43 660 2222222", true),
+		card("6", 2, "spusu", "", true),
+	}, &phoneagent.SIMsEvent{SIMs: []phoneagent.SIM{
+		agentSIM(1, true, "+436602222222", "spusu", "Private"),
+		agentSIM(2, false, "", "spusu", "Work"),
+	}})
+	assert.Equal(t, 1, list[0].Agent.Sub)
+	require.NotNil(t, list[1].Agent)
+	assert.Equal(t, 2, list[1].Agent.Sub)
+	assert.False(t, list[1].Active)
+}
+
+// Two profiles of one carrier, without numbers: the phone reports SIM 1 disabled and SIM 2 active,
+// Google Messages lists both as active. Carrier names can't say which of Google's SIMs is which,
+// so neither is matched, and a room whose SIM is gone must not fall back to either of them.
+func TestSelectSIMAmbiguousCarrier(t *testing.T) {
+	cards := []*gmproto.SIMCard{
+		card("10", 1, "spusu", "", true),
+		card("20", 2, "spusu", "", true),
+		card("30", 3, "A1", "", false),
+	}
+	agent := &phoneagent.SIMsEvent{
+		DefaultSMSSub: ptr.Ptr(2),
+		SIMs: []phoneagent.SIM{
+			agentSIM(1, false, "", "spusu", "Old"),
+			agentSIM(2, true, "", "spusu", "New"),
+		},
+	}
+	list := buildSIMList(cards, agent)
+	for _, entry := range list[:2] {
+		assert.Nil(t, entry.Agent, "matched one-to-one only")
+		assert.True(t, entry.Active, "Google's own state counts")
+		assert.True(t, entry.Uncertain)
+	}
+
+	// The room's own SIM per Google, with a notice saying it's a guess
+	sel := selectSIM(list, agent, "", "", "10")
+	assert.False(t, sel.Fallback)
+	assert.False(t, sel.NoSIM)
+	assert.Equal(t, "10", sel.ParticipantID())
+	assert.Equal(t, "uncertain:10", sel.NoticeKey())
+	assert.Contains(t, sel.Notice(), "doesn't say which")
+
+	// The room's SIM is gone: no fallback to a SIM that may be the disabled one
+	sel = selectSIM(list, agent, "", "", "30")
+	assert.True(t, sel.Fallback)
+	assert.True(t, sel.NoSIM)
+	assert.True(t, sel.Ambiguous)
+	assert.Nil(t, sel.SIM)
+	assert.Equal(t, "30>?", sel.NoticeKey())
+	assert.Contains(t, sel.SendError(), "choose a SIM")
+
+	// An override of an uncertain SIM is the room's own choice
+	sel = selectSIM(list, agent, "20", "", "30")
+	assert.Equal(t, "20", sel.ParticipantID())
+	assert.False(t, sel.NoSIM)
+
+	// With numbers the match is certain, and the fallback goes to the phone's default SMS SIM
+	cards[0] = card("10", 1, "spusu", "+43 660 1111111", true)
+	cards[1] = card("20", 2, "spusu", "+43 660 2222222", true)
+	agent.SIMs[0] = agentSIM(1, false, "+436601111111", "spusu", "Old")
+	agent.SIMs[1] = agentSIM(2, true, "+436602222222", "spusu", "New")
+	list = buildSIMList(cards, agent)
+	assert.False(t, list[0].Active)
+	sel = selectSIM(list, agent, "", "", "30")
+	assert.Equal(t, "20", sel.ParticipantID())
+	assert.Equal(t, "30>20", sel.NoticeKey())
+}
+
+// A SIM without payload can't be sent from, and when no SIM can be, the selection says so.
+func TestSelectSIMUnusable(t *testing.T) {
+	noPayload := card("2", 1, "spusu", "", true)
+	noPayload.SIMData.SIMPayload = nil
+	list := buildSIMList([]*gmproto.SIMCard{noPayload}, nil)
+	assert.False(t, list[0].Active)
+	sel := selectSIM(list, nil, "", "", "2")
+	assert.True(t, sel.NoSIM)
+	assert.Nil(t, sel.Card())
+	assert.Contains(t, sel.SendError(), "not active")
+
+	// No conversation default and nothing active
+	sel = selectSIM(list, nil, "", "", "")
+	assert.True(t, sel.NoSIM)
+	assert.False(t, sel.Fallback)
+	assert.Contains(t, sel.SendError(), "No SIM is active")
 }
 
 func TestSelectSIM(t *testing.T) {
@@ -165,19 +254,21 @@ func TestSelectSIM(t *testing.T) {
 	assert.False(t, sel.Fallback)
 	assert.Equal(t, "2", sel.ParticipantID())
 
-	// No SIM is active at all
+	// No SIM is active at all: sending fails
 	none := buildSIMList([]*gmproto.SIMCard{card("2", 1, "spusu", "", false)}, nil)
 	sel = selectSIM(none, nil, "", "", "2")
 	assert.True(t, sel.Fallback)
+	assert.True(t, sel.NoSIM)
 	assert.Nil(t, sel.SIM)
 	assert.Nil(t, sel.Card())
-	assert.Equal(t, "2", sel.ParticipantID(), "still sends as the wanted SIM")
 	assert.Contains(t, sel.FallbackReason(), "no other SIM is active")
-	assert.Equal(t, "SIM: none active", simTopic(sel))
+	assert.Equal(t, sel.FallbackReason(), sel.SendError())
+	assert.Equal(t, "SIM: none usable", simTopic(sel))
 
 	// SIMs not known yet: keep upstream behavior
 	sel = selectSIM(nil, nil, "", "", "2")
 	assert.False(t, sel.Fallback)
+	assert.False(t, sel.NoSIM)
 	assert.Equal(t, "2", sel.ParticipantID())
 	assert.Empty(t, simTopic(sel))
 }

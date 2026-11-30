@@ -58,7 +58,7 @@ func portalSIMShown(meta *PortalMetadata, sel simSelection) bool {
 // applyPortalSIM stores the SIM a portal sends from in its metadata, and tells the room when it
 // starts or stops falling back to another SIM. It must run in the portal's event loop.
 func (gc *GMClient) applyPortalSIM(ctx context.Context, portal *bridgev2.Portal, sel simSelection) (changed bool) {
-	if sel.SIM == nil && !sel.Fallback {
+	if sel.SIM == nil && !sel.NoSIM {
 		// No SIMs known yet
 		return false
 	}
@@ -81,7 +81,7 @@ func (gc *GMClient) applyPortalSIM(ctx context.Context, portal *bridgev2.Portal,
 	key := sel.NoticeKey()
 	if key != meta.SIMNoticeKey {
 		if key != "" {
-			gc.sendSIMNotice(ctx, portal, sel.FallbackReason())
+			gc.sendSIMNotice(ctx, portal, sel.Notice())
 		} else if meta.SIMNoticeKey != "" && sel.SIM != nil {
 			gc.sendSIMNotice(ctx, portal, fmt.Sprintf("Messages are sent from the %s, %s, again.", sel.Source, sel.SIM.Describe()))
 		}
