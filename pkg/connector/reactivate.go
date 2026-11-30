@@ -29,67 +29,147 @@ import (
 )
 
 // Automatic reactivation after the bridge stopped being the active Google Messages web session (the user
-// opened Messages in a browser, or another bridge instance took the session). Each takeover that follows a
-// reactivation within reactivateStableAfter doubles the wait, and after reactivateMaxTakeovers such takeovers
-// in a row the bridge stops and waits for the set-active command. That way two bridge instances on the same
-// account can't take the session from each other forever.
+// opened Messages in a browser, or another bridge instance took the session). Each attempt to take the
+// session back waits twice as long as the one before, and after reactivateMaxAttempts attempts in a row the
+// bridge stops and waits for the set-active command. That way two bridge instances on the same account can't
+// take the session from each other forever, and failing requests are bounded the same way. The count starts
+// over only for a takeover that comes reactivateStableAfter after a successful reactivation.
 const (
 	reactivateDelay           = 30 * time.Second
 	reactivateAggressiveDelay = 5 * time.Second
 	reactivateMaxDelay        = 1 * time.Hour
 	reactivateStableAfter     = 1 * time.Hour
-	reactivateMaxTakeovers    = 8
+	reactivateMaxAttempts     = 8
+)
+
+type reactivateResult int
+
+const (
+	reactivateScheduled reactivateResult = iota
+	// reactivatePending: an attempt is already scheduled or running, so a repeated alert changes nothing.
+	reactivatePending
+	// reactivateGaveUp: too many attempts in a row, waiting for set-active.
+	reactivateGaveUp
+	// reactivateStopped: the client was disconnected since the attempt started.
+	reactivateStopped
 )
 
 type reactivator struct {
-	lock            sync.Mutex
-	takeovers       int
+	lock     sync.Mutex
+	attempts int
+	// lastReactivated is when the last successful attempt made the bridge active, zero if the last attempt
+	// failed.
 	lastReactivated time.Time
 	gaveUp          bool
-	timer           *time.Timer
+	// pending is set from scheduling an attempt until it succeeds, gives up or is stopped.
+	pending bool
+	// gen changes on stop and reset, which invalidates attempts in flight.
+	gen   uint64
+	timer *time.Timer
 }
 
-// next registers a takeover at now and returns how long to wait before reactivating, or ok=false if the
-// session was taken over too often in a row and the bridge should wait for set-active.
-func (r *reactivator) next(now time.Time, initial time.Duration) (delay time.Duration, takeover int, ok bool) {
+// takeover registers that the session was taken over at now. If an attempt should be made, it returns
+// reactivateScheduled, the delay before the attempt, its number, and the generation to pass to arm,
+// succeeded and failed.
+func (r *reactivator) takeover(now time.Time, initial time.Duration) (delay time.Duration, attempt int, gen uint64, res reactivateResult) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
+	if r.pending {
+		return 0, r.attempts, r.gen, reactivatePending
+	}
 	if !r.lastReactivated.IsZero() && now.Sub(r.lastReactivated) >= reactivateStableAfter {
 		// The bridge stayed active for a while, so this is a new takeover, not ping-pong.
-		r.takeovers = 0
+		r.attempts = 0
 		r.gaveUp = false
 	}
-	if r.gaveUp || r.takeovers >= reactivateMaxTakeovers {
-		r.gaveUp = true
-		return 0, r.takeovers, false
+	delay, res = r.nextAttemptLocked(initial)
+	return delay, r.attempts, r.gen, res
+}
+
+// failed registers that the attempt of generation gen failed, and returns the delay before the next one.
+func (r *reactivator) failed(gen uint64, initial time.Duration) (delay time.Duration, attempt int, res reactivateResult) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if gen != r.gen {
+		return 0, r.attempts, reactivateStopped
 	}
-	delay = initial
-	for i := 0; i < r.takeovers && delay < reactivateMaxDelay; i++ {
+	r.lastReactivated = time.Time{}
+	delay, res = r.nextAttemptLocked(initial)
+	return delay, r.attempts, res
+}
+
+func (r *reactivator) nextAttemptLocked(initial time.Duration) (time.Duration, reactivateResult) {
+	if r.gaveUp || r.attempts >= reactivateMaxAttempts {
+		r.gaveUp = true
+		r.pending = false
+		return 0, reactivateGaveUp
+	}
+	delay := initial
+	for i := 0; i < r.attempts && delay < reactivateMaxDelay; i++ {
 		delay *= 2
 	}
-	delay = min(delay, reactivateMaxDelay)
-	r.takeovers++
-	return delay, r.takeovers, true
+	r.attempts++
+	r.pending = true
+	return min(delay, reactivateMaxDelay), reactivateScheduled
 }
 
-// reactivated records that the bridge made itself the active session at now.
-func (r *reactivator) reactivated(now time.Time) {
+// arm runs fn after delay unless the reactivator was stopped since gen. It returns whether it did.
+func (r *reactivator) arm(gen uint64, delay time.Duration, fn func()) bool {
 	r.lock.Lock()
-	r.lastReactivated = now
-	r.lock.Unlock()
+	defer r.lock.Unlock()
+	if gen != r.gen {
+		return false
+	}
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.timer = time.AfterFunc(delay, fn)
+	return true
 }
 
-// reset forgets previous takeovers, e.g. after the user ran set-active.
+// succeeded records that the attempt of generation gen made the bridge the active session at now.
+func (r *reactivator) succeeded(gen uint64, now time.Time) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if gen == r.gen {
+		r.lastReactivated = now
+		r.pending = false
+	}
+}
+
+// settled records that the attempt of generation gen wasn't needed (the bridge became active on its own).
+func (r *reactivator) settled(gen uint64) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if gen == r.gen {
+		r.pending = false
+	}
+}
+
+// reset forgets previous attempts, e.g. after the user ran set-active.
 func (r *reactivator) reset() {
 	r.lock.Lock()
-	r.takeovers = 0
+	defer r.lock.Unlock()
+	r.stopLocked()
+	r.attempts = 0
 	r.gaveUp = false
 	r.lastReactivated = time.Time{}
+}
+
+// stop cancels a scheduled attempt and makes an attempt in flight forget its result, e.g. on disconnect.
+func (r *reactivator) stop() {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	r.stopLocked()
+}
+
+func (r *reactivator) stopLocked() {
+	r.gen++
+	r.pending = false
 	if r.timer != nil {
 		r.timer.Stop()
 		r.timer = nil
 	}
-	r.lock.Unlock()
 }
 
 func (r *reactivator) hasGivenUp() bool {
@@ -98,61 +178,60 @@ func (r *reactivator) hasGivenUp() bool {
 	return r.gaveUp
 }
 
-func (r *reactivator) schedule(delay time.Duration, fn func()) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if r.timer != nil {
-		r.timer.Stop()
+func (gc *GMClient) reactivateInitialDelay() time.Duration {
+	if gc.Main.Config.AggressiveReconnect {
+		return reactivateAggressiveDelay
 	}
-	r.timer = time.AfterFunc(delay, fn)
-}
-
-func (r *reactivator) stop() {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	if r.timer != nil {
-		r.timer.Stop()
-		r.timer = nil
-	}
+	return reactivateDelay
 }
 
 // scheduleReactivate is called when the bridge stopped being the active session and auto_reactivate is on.
 func (gc *GMClient) scheduleReactivate() {
 	log := gc.UserLogin.Log.With().Str("action", "auto reactivate").Logger()
-	initial := reactivateDelay
-	if gc.Main.Config.AggressiveReconnect {
-		initial = reactivateAggressiveDelay
-	}
-	delay, takeover, ok := gc.reactivate.next(time.Now(), initial)
-	if !ok {
-		log.Warn().
-			Int("takeovers", takeover).
-			Msg("Bridge session was taken over too often in a row, not reactivating automatically until set-active is used")
-		return
-	}
-	log.Info().
-		Stringer("delay", delay).
-		Int("takeover", takeover).
-		Msg("Bridge session became inactive, reactivating after delay")
-	gc.reactivate.schedule(delay, func() { gc.autoReactivate(log) })
+	delay, attempt, gen, res := gc.reactivate.takeover(time.Now(), gc.reactivateInitialDelay())
+	gc.armReactivate(log, gen, delay, attempt, res)
 }
 
-func (gc *GMClient) autoReactivate(log zerolog.Logger) {
+func (gc *GMClient) armReactivate(log zerolog.Logger, gen uint64, delay time.Duration, attempt int, res reactivateResult) {
+	switch res {
+	case reactivatePending:
+		log.Debug().Int("attempt", attempt).Msg("Bridge session became inactive again, reactivation already scheduled")
+	case reactivateGaveUp:
+		log.Warn().
+			Int("attempts", attempt).
+			Msg("Bridge session was taken over too often in a row, not reactivating automatically until set-active is used")
+	case reactivateStopped:
+		log.Debug().Msg("Client was disconnected, not reactivating")
+	case reactivateScheduled:
+		log.Info().
+			Stringer("delay", delay).
+			Int("attempt", attempt).
+			Msg("Bridge session became inactive, reactivating after delay")
+		if !gc.reactivate.arm(gen, delay, func() { gc.autoReactivate(log, gen) }) {
+			log.Debug().Msg("Client was disconnected, not reactivating")
+		}
+	}
+}
+
+func (gc *GMClient) autoReactivate(log zerolog.Logger, gen uint64) {
 	cli := gc.Client
 	if gc.browserInactiveType == "" {
 		log.Info().Msg("Bridge session became active on its own, not reactivating")
+		gc.reactivate.settled(gen)
 		return
 	} else if cli == nil {
+		gc.reactivate.settled(gen)
 		return
 	}
 	log.Info().Msg("Reactivating bridge session")
 	if err := cli.SetActiveSession(log.WithContext(gc.Main.br.BackgroundCtx)); err != nil {
 		log.Warn().Err(err).Msg("Failed to reactivate bridge session, trying again later")
-		// Counts as another takeover, so failures are bounded the same way.
-		gc.scheduleReactivate()
+		// Counts as another attempt, so failures are bounded the same way.
+		delay, attempt, res := gc.reactivate.failed(gen, gc.reactivateInitialDelay())
+		gc.armReactivate(log, gen, delay, attempt, res)
 		return
 	}
-	gc.reactivate.reactivated(time.Now())
+	gc.reactivate.succeeded(gen, time.Now())
 }
 
 var cmdSetActive = &commands.FullHandler{
