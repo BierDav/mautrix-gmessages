@@ -74,3 +74,29 @@ func TestClientReportsCookieChanges(t *testing.T) {
 		t.Errorf("got CookiesUpdated events %+v, want one for __Secure-1PSIDCC", updates)
 	}
 }
+
+// Fourth review, finding 2: the cookie version only changes with the cookies that identify or authenticate
+// the session, not with SIDCC and friends, which Google updates on nearly every response.
+func TestCookiesVersionIgnoresSIDCCChurn(t *testing.T) {
+	ad := &AuthData{}
+	ad.SetCookies(map[string]string{"SID": "sid", "__Secure-1PSIDTS": "old", "SIDCC": "old"})
+	version := ad.CookiesVersion()
+	changed := ad.UpdateCookiesFromResponse(responseSettingCookies(
+		"SIDCC=new; Domain=.google.com", "__Secure-1PSIDCC=new; Domain=.google.com",
+		"__Secure-3PSIDCC=new; Domain=.google.com", "NID=new; Domain=.google.com",
+	))
+	if len(changed) != 4 {
+		t.Errorf("changed %q, want all four cookies reported", changed)
+	}
+	if got := ad.CookiesVersion(); got != version {
+		t.Errorf("cookie version changed from %d to %d on SIDCC churn", version, got)
+	}
+	for _, name := range []string{"__Secure-1PSIDTS", "__Secure-3PSIDTS", "SID", "SAPISID", "__Secure-OSID"} {
+		ad.UpdateCookiesFromResponse(responseSettingCookies(name + "=rotated; Domain=.google.com"))
+		if got := ad.CookiesVersion(); got == version {
+			t.Errorf("cookie version didn't change when %s changed", name)
+		} else {
+			version = got
+		}
+	}
+}

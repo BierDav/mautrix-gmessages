@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,8 +49,8 @@ type AuthData struct {
 	PairingID   uuid.UUID `json:"pairing_id,omitempty"`
 
 	Cookies map[string]string `json:"cookies,omitempty"`
-	// cookieVersion changes whenever Cookies changes, so the auth recovery can tell whether a rejection
-	// was about the cookies the session holds now.
+	// cookieVersion changes whenever a session cookie (see sessionCookies) changes, so the auth recovery can
+	// tell whether a rejection was about the cookies the session holds now.
 	cookieVersion uint64
 
 	// lock guards every field above once the auth data is in use by a client. Code that changes a field
@@ -74,7 +75,19 @@ func (ad *AuthData) SetCookies(cookies map[string]string) {
 	ad.lock.Unlock()
 }
 
-// CookiesVersion returns a value that changes whenever the cookies change.
+// sessionCookies are the cookies that identify or authenticate the Google account session. Others, such as
+// SIDCC and __Secure-1PSIDCC, which Google updates on nearly every response, don't change which session a
+// request belongs to, so changing them doesn't change CookiesVersion.
+var sessionCookies = map[string]bool{
+	"SID": true, "HSID": true, "SSID": true, "APISID": true, "SAPISID": true,
+	"__Secure-1PSID": true, "__Secure-3PSID": true,
+	"__Secure-1PAPISID": true, "__Secure-3PAPISID": true,
+	"__Secure-1PSIDTS": true, "__Secure-3PSIDTS": true,
+	"OSID": true, "__Secure-OSID": true,
+}
+
+// CookiesVersion returns a value that changes whenever the cookies are replaced or a session cookie (one that
+// identifies or authenticates the session, such as SID or __Secure-1PSIDTS) changes.
 func (ad *AuthData) CookiesVersion() uint64 {
 	ad.lock.RLock()
 	defer ad.lock.RUnlock()
@@ -237,7 +250,7 @@ func (ad *AuthData) updateCookiesFromResponseLocked(resp *http.Response) (change
 			changed = append(changed, cookie.Name)
 		}
 	}
-	if len(changed) > 0 {
+	if slices.ContainsFunc(changed, func(name string) bool { return sessionCookies[name] }) {
 		ad.cookieVersion++
 	}
 	return changed
