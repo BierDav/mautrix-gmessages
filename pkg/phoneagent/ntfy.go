@@ -21,12 +21,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
+
+// DefaultIdleTimeout is how long a subscription may stay silent before it's treated as dead. ntfy
+// sends a keepalive event every 45 seconds by default, so silence means the connection (or a proxy
+// on the way) stopped forwarding.
+const DefaultIdleTimeout = 2 * time.Minute
+
+// ErrIdle is returned by Subscribe when the stream stayed silent for the idle timeout.
+var ErrIdle = errors.New("ntfy stream was silent for too long")
 
 // NtfyMessage is one line of ntfy's JSON stream.
 type NtfyMessage struct {
@@ -58,6 +68,9 @@ type Ntfy struct {
 	BaseURL string
 	Token   string
 	HTTP    *http.Client
+	// IdleTimeout ends a subscription that receives nothing (not even a keepalive) for this long.
+	// Zero means DefaultIdleTimeout.
+	IdleTimeout time.Duration
 }
 
 func (n *Ntfy) topicURL(topic string, suffix string) (string, error) {
@@ -99,8 +112,9 @@ func (n *Ntfy) Publish(ctx context.Context, topic string, body []byte) error {
 }
 
 // Subscribe reads a topic's JSON stream from since (a message ID, a duration like "12h", a unix
-// timestamp or "all") until the connection ends or ctx is cancelled, calling handle for every
-// message event. It returns the ID of the last message handled.
+// timestamp or "all") until the connection ends, ctx is cancelled or the stream stays silent for
+// the idle timeout (ErrIdle), calling handle for every message event. It returns the ID of the
+// last message handled.
 func (n *Ntfy) Subscribe(ctx context.Context, topic, since string, handle func(*NtfyMessage)) (lastID string, err error) {
 	target, err := n.topicURL(topic, "/json")
 	if err != nil {
@@ -109,6 +123,15 @@ func (n *Ntfy) Subscribe(ctx context.Context, topic, since string, handle func(*
 	if since != "" {
 		target += "?since=" + url.QueryEscape(since)
 	}
+	idleTimeout := n.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultIdleTimeout
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// Covers waiting for the response headers too
+	idle := time.AfterFunc(idleTimeout, func() { cancel(ErrIdle) })
+	defer idle.Stop()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return "", err
@@ -116,19 +139,33 @@ func (n *Ntfy) Subscribe(ctx context.Context, topic, since string, handle func(*
 	n.authorize(req)
 	resp, err := n.HTTP.Do(req)
 	if err != nil {
-		return "", err
+		return "", idleError(ctx, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", newHTTPError("subscribe", resp)
 	}
-	return readStream(resp.Body, handle)
+	lastID, err = readStream(resp.Body, func() { idle.Reset(idleTimeout) }, handle)
+	return lastID, idleError(ctx, err)
 }
 
-func readStream(r io.Reader, handle func(*NtfyMessage)) (lastID string, err error) {
+// idleError replaces the error of a read that the idle timer cut off with ErrIdle.
+func idleError(ctx context.Context, err error) error {
+	if err != nil && errors.Is(context.Cause(ctx), ErrIdle) {
+		return ErrIdle
+	}
+	return err
+}
+
+// readStream handles the message events of a JSON stream. alive (may be nil) is called for every
+// line, keepalives included.
+func readStream(r io.Reader, alive func(), handle func(*NtfyMessage)) (lastID string, err error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
+		if alive != nil {
+			alive()
+		}
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
 			continue

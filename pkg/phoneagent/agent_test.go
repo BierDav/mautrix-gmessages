@@ -165,3 +165,37 @@ func TestAgentPublishError(t *testing.T) {
 	require.ErrorAs(t, err, &httpErr)
 	assert.Equal(t, http.StatusForbidden, httpErr.StatusCode)
 }
+
+// A proxy that keeps the response open but stops forwarding must not leave the bridge on stale data.
+func TestSubscribeIdleTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintln(w, `{"id":"1","time":1,"event":"message","topic":"t","message":"hi"}`)
+		w.(http.Flusher).Flush()
+		if r.URL.Query().Get("since") == "keepalive" {
+			for i := 0; i < 8; i++ {
+				time.Sleep(50 * time.Millisecond)
+				fmt.Fprintln(w, `{"id":"k","time":1,"event":"keepalive","topic":"t"}`)
+				w.(http.Flusher).Flush()
+			}
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	n := &Ntfy{BaseURL: srv.URL, HTTP: srv.Client(), IdleTimeout: 200 * time.Millisecond}
+
+	start := time.Now()
+	var got []string
+	lastID, err := n.Subscribe(context.Background(), "t", "all", func(msg *NtfyMessage) { got = append(got, msg.Message) })
+	assert.ErrorIs(t, err, ErrIdle)
+	assert.Equal(t, "1", lastID)
+	assert.Equal(t, []string{"hi"}, got)
+	assert.Less(t, time.Since(start), 5*time.Second)
+
+	// Keepalives keep a quiet stream open past the idle timeout
+	start = time.Now()
+	_, err = n.Subscribe(context.Background(), "t", "keepalive", func(msg *NtfyMessage) {})
+	assert.NotErrorIs(t, err, ErrIdle)
+	assert.GreaterOrEqual(t, time.Since(start), 400*time.Millisecond)
+}
