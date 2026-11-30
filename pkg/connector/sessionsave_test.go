@@ -116,3 +116,31 @@ func TestAuthRecoveryExhaustedCode(t *testing.T) {
 		}
 	}
 }
+
+// Logging in again over an invalidated session connects the libgm client without GMClient.Connect, and must
+// still resume saving the credentials, which the invalidation stopped.
+func TestSessionSaverStartsAfterReloginConnect(t *testing.T) {
+	withSessionSaveDelay(t, time.Hour)
+	var s sessionSaver
+	var rec saveRecorder
+	s.stop(rec.save) // invalidateSession -> Disconnect
+	if s.running() {
+		t.Fatal("saver running after stop")
+	}
+	if err := s.startAfter(func() error { return errors.New("rejected") }); err == nil {
+		t.Fatal("startAfter swallowed the connect error")
+	}
+	if s.running() {
+		t.Error("saver started although connecting failed")
+	}
+	if err := s.startAfter(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !s.running() {
+		t.Fatal("saver not running after connecting")
+	}
+	s.saveNow(context.Background(), "cookies updated", rec.save)
+	if got := rec.get(); len(got) != 1 {
+		t.Errorf("saves %q after logging in again, want one", got)
+	}
+}

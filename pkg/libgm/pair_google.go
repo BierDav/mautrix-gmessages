@@ -325,9 +325,8 @@ func (c *Client) DoGaiaPairing(ctx context.Context, emojiCallback func(string)) 
 	}
 	c.triggerEvent(&events.PairSuccessful{PhoneID: phoneID})
 
-	gen := c.sessionGen.Load()
 	go func() {
-		err := c.connectAfterPairing(gen)
+		err := c.Reconnect(context.TODO())
 		if err != nil {
 			c.Logger.Err(err).Msg("Failed to reconnect after Google pair success")
 		}
@@ -450,16 +449,10 @@ func (c *Client) StartGaiaPairing(ctx, bgCtx context.Context) (string, *PairingS
 		return "", nil, fmt.Errorf("failed to parse destination UUID: %w", err)
 	}
 	c.AuthData.DestRegID = destRegUUID
-	// Wait for the long polling to connect, or to stop without connecting (e.g. on Disconnect).
-	longPollConnected := make(chan struct{})
-	var connectedOnce sync.Once
-	markConnected := func() { connectedOnce.Do(func() { close(longPollConnected) }) }
-	listener := c.newListener()
-	go func() {
-		defer markConnected()
-		c.doLongPoll(bgCtx, listener, false, false, func(context.Context) { markConnected() })
-	}()
-	<-longPollConnected
+	var longPollConnectWait sync.WaitGroup
+	longPollConnectWait.Add(1)
+	go c.doLongPoll(bgCtx, false, false, longPollConnectWait.Done)
+	longPollConnectWait.Wait()
 	ps := NewPairingSession(*destRegDev)
 	clientInit, _, err := ps.PreparePayloads()
 	if err != nil {

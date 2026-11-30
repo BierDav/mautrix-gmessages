@@ -29,8 +29,6 @@ const NoSIMMessage = "Google Messages on your phone isn't reporting a SIM card. 
 const NotDefaultSMSAppMessage = "Google Messages isn't set as the default SMS app on your phone, which can stop SMS and MMS from sending. Set Google Messages as the default SMS app, then try again."
 const MMSTooLargeMessage = "This MMS didn't send. The attachment is probably too large for your carrier's MMS limit, so try a smaller file or send a link instead."
 
-const googleCookieReloginMessage = "Your Google Messages browser session ended. Send `relogin <login ID> qr` to the bridge bot to log in again. QR pairing is more stable because it does not depend on browser cookies. On the same phone, open Google Messages and tap your profile picture, then Device pairing, then QR code scanner."
-
 const (
 	GMListenError               status.BridgeStateErrorCode = "gm-listen-error"
 	GMFatalError                status.BridgeStateErrorCode = "gm-listen-fatal-error"
@@ -69,17 +67,17 @@ func init() {
 		GMConnectionFailed:          "Failed to connect to Google Messages",
 		GMPingFailed:                "Couldn't reach Google Messages, the bridge will keep retrying",
 		GMNotLoggedIn:               "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
-		GMNotLoggedInCanReauth:      googleCookieReloginMessage,
-		GMNotLoggedInCanRepair:      googleCookieReloginMessage,
+		GMNotLoggedInCanReauth:      "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
+		GMNotLoggedInCanRepair:      "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMUnpaired:                  "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMUnpaired404:               "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMUnpairedKeysRejected:      "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMUnpairedOtherPhone:        "Unpaired from Google Messages. Google Messages is also set up on another phone with this Google account, which can disconnect this one every day. Sign out of Google Messages on the other phone, then re-link the connection.",
 		GMLoggedOut401:              "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
-		GMLoggedOutWorkspaceSession: googleCookieReloginMessage + " Google Workspace accounts may also have a web session timeout set by the administrator.",
+		GMLoggedOutWorkspaceSession: "Google signed this account out. If it's a Google Workspace account, Google signs it out of Google on the web every 14 days by default; on some Workspace plans the admin can change this in Google session control. Sign in again to reconnect.",
 		GMLoggedOutInvalidCreds:     "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMUnpaired403:               "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
-		GMLoggedOutNoEmailInConfig:  googleCookieReloginMessage,
+		GMLoggedOutNoEmailInConfig:  "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMNotDefaultSMSApp:          "Google Messages isn't set as the default SMS app. Please set the default SMS app on your Android phone to Google Messages to continue using SMS/RCS.",
 		GMBrowserInactive:           "Google Messages opened in another browser. Send `set-active` to the bridge bot to reconnect",
 		GMBrowserInactiveTimeout:    "Google Messages disconnected due to timeout. Send `set-active` to the bridge bot to reconnect",

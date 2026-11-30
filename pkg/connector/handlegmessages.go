@@ -55,11 +55,6 @@ import (
 
 func (gc *GMClient) handleGMEvent(rawEvt any) {
 	// Note: this is called synchronously and must not block on any requests to Google Messages.
-	gc.eventLock.RLock()
-	defer gc.eventLock.RUnlock()
-	if gc.replaced.Load() {
-		return
-	}
 
 	log := gc.UserLogin.Log.With().
 		Str("action", "handle gmessages event").
@@ -105,7 +100,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		go gc.hackyResetActive()
 	case *events.PingFailed:
 		if errors.Is(evt.Error, events.ErrRequestedEntityNotFound) {
-			go gc.invalidateSession(ctx, gc.sessionRef(), status.BridgeState{
+			go gc.invalidateSession(ctx, status.BridgeState{
 				StateEvent: status.StateBadCredentials,
 				Error:      GMUnpaired404,
 				UserAction: status.UserActionRelogin,
@@ -124,7 +119,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		}
 	case *gmproto.RevokePairData:
 		log.Info().Any("revoked_device", evt.GetRevokedDevice()).Msg("Got pair revoked event")
-		go gc.invalidateSession(ctx, gc.sessionRef(), status.BridgeState{
+		go gc.invalidateSession(ctx, status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      GMUnpaired,
 			UserAction: status.UserActionRelogin,
@@ -132,7 +127,6 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 		//go gc.sendMarkdownBridgeAlert(ctx, true, "Unpaired from Google Messages. Log in again to continue using the bridge.")
 	case *events.GaiaLoggedOut:
 		log.Info().Msg("Got gaia logout event")
-		ref := gc.sessionRef()
 		go func() {
 			state := status.BridgeState{
 				StateEvent: status.StateBadCredentials,
@@ -146,7 +140,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 				log.Info().Msg("Another phone is registered on the Google account")
 				state.Error = GMUnpairedOtherPhone
 			}
-			gc.invalidateSession(ctx, ref, state, true, false)
+			gc.invalidateSession(ctx, state, true, false)
 		}()
 		//go gc.sendMarkdownBridgeAlert(ctx, true, "Unpaired from Google Messages. Log in again to continue using the bridge.")
 	case *events.AuthTokenRefreshed:
@@ -212,14 +206,9 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 					Str("conversation_id", evt.GetConversationID()).
 					Str("message_id", evt.GetMessageID()).
 					Msg("Message queue is full, messages may be out of order")
-				if worker := gc.messageQueueWorker.Load(); worker != nil {
-					go func() {
-						select {
-						case gc.messageQueue <- evt:
-						case <-worker.Done():
-						}
-					}()
-				}
+				go func() {
+					gc.messageQueue <- evt
+				}()
 			}
 		}
 	case *gmproto.TypingData:
@@ -281,15 +270,11 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 	}
 }
 
-func (gc *GMClient) startMessageQueue(ctx context.Context) {
+func (gc *GMClient) handleMessageQueue(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
-	if previous := gc.messageQueueWorker.Swap(&messageQueueWorker{Context: ctx, cancel: cancel}); previous != nil {
-		previous.cancel()
+	if prevCancel := gc.stopMessageQueue.Swap(&cancel); prevCancel != nil {
+		(*prevCancel)()
 	}
-	go gc.handleMessageQueue(ctx, cancel)
-}
-
-func (gc *GMClient) handleMessageQueue(ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
 
 	for {
@@ -297,9 +282,6 @@ func (gc *GMClient) handleMessageQueue(ctx context.Context, cancel context.Cance
 		case <-ctx.Done():
 			return
 		case msg := <-gc.messageQueue:
-			if ctx.Err() != nil {
-				return
-			}
 			gc.Main.br.QueueRemoteEvent(gc.UserLogin, &MessageEvent{
 				WrappedMessage: msg,
 				g:              gc,
@@ -492,7 +474,7 @@ func (gc *GMClient) handleSettings(ctx context.Context, settings *gmproto.Settin
 			Any("sims", gc.Meta.GetSIMs()).
 			Any("rcs_settings", gc.Meta.Settings).
 			Msg("Settings changed, saving")
-		err := gc.saveLogin(ctx)
+		err := gc.UserLogin.Save(ctx)
 		if err != nil {
 			log.Err(err).Msg("Failed to save SIM details")
 		}
@@ -509,37 +491,28 @@ func (gc *GMClient) invalidateSessionIfCredentialError(ctx context.Context, err 
 		Info:       map[string]any{"go_error": err.Error()},
 	}
 	var httpErr events.HTTPError
-	var cookiesRejected *libgm.CookiesRejectedError
-	ref := gc.sessionRef()
 	switch {
 	case errors.Is(err, libgm.ErrAuthRecoveryExhausted):
-		googleAccount := ref.session.IsGoogleAccount()
-		if errors.As(err, &cookiesRejected) {
-			ref.cookieVersion = &cookiesRejected.Version
-		}
-		state.Error = authRecoveryExhaustedCode(err, googleAccount)
-		// A Google account session needs new cookies and can keep its pairing. A QR pairing has no cookies:
-		// Google rejected the pairing itself, so drop it, or the session would still look logged in and retry
-		// the rejected pairing after a restart. The phone identity in the login metadata stays for re-login.
-		go gc.invalidateSession(ctx, ref, state, !googleAccount, googleAccount)
+		state.Error = authRecoveryExhaustedCode(err, gc.Meta.Session.IsGoogleAccount())
+		go gc.invalidateSession(ctx, state, false, true)
 	case errors.Is(err, events.ErrRequestedEntityNotFound):
 		state.Error = GMUnpaired404
-		go gc.invalidateSession(ctx, ref, state, true, false)
+		go gc.invalidateSession(ctx, state, true, false)
 	case errors.Is(err, libgm.ErrPairingKeysRejected):
 		state.Error = GMUnpairedKeysRejected
-		go gc.invalidateSession(ctx, ref, state, true, false)
+		go gc.invalidateSession(ctx, state, true, false)
 	case errors.Is(err, events.ErrInvalidCredentials):
 		state.Error = GMLoggedOutInvalidCreds
-		go gc.invalidateSession(ctx, ref, state, false, true)
+		go gc.invalidateSession(ctx, state, false, true)
 	case errors.Is(err, libgm.ErrPairingPermissionDenied):
 		state.Error = GMUnpaired403
-		go gc.invalidateSession(ctx, ref, state, true, false)
+		go gc.invalidateSession(ctx, state, true, false)
 	case errors.As(err, &httpErr) && httpErr.Action == "polling" && httpErr.Resp.StatusCode == http.StatusUnauthorized:
 		state.Error = GMLoggedOut401
-		if isWorkspaceEmail(ref.session.Mobile.GetSourceID()) {
+		if isWorkspaceEmail(gc.Meta.Session.Mobile.GetSourceID()) {
 			state.Error = GMLoggedOutWorkspaceSession
 		}
-		go gc.invalidateSession(ctx, ref, state, false, true)
+		go gc.invalidateSession(ctx, state, false, true)
 	default:
 		return false
 	}
@@ -551,53 +524,9 @@ func isWorkspaceEmail(email string) bool {
 	return ok && domain != "gmail.com" && domain != "googlemail.com"
 }
 
-// sessionRef is the session an invalidation is about.
-type sessionRef struct {
-	session *libgm.AuthData
-	// cookieVersion, if set, is the version of the cookies Google rejected.
-	cookieVersion *uint64
-}
-
-func (gc *GMClient) sessionRef() sessionRef {
-	return sessionRef{session: gc.Meta.currentSession()}
-}
-
-// invalidateSession drops the pairing and/or the cookies of the session in ref and sends state. It does
-// nothing if the login's session changed since ref was taken (a re-login or another invalidation), or if the
-// cookies changed since Google rejected them, so a late invalidation can't drop newer credentials.
-//
-// ctx is only used for logging: the client's connection, which ctx may belong to, ends here, and the
-// invalidation must still be saved.
-func (gc *GMClient) invalidateSession(ctx context.Context, ref sessionRef, state status.BridgeState, deletePairing, deleteCookies bool) {
-	log := zerolog.Ctx(ctx)
-	gc.sessionLock.Lock()
-	defer gc.sessionLock.Unlock()
-	if gc.replaced.Load() || gc.Meta.Session == nil {
-		return
-	} else if gc.Meta.Session != ref.session {
-		log.Debug().Msg("Not invalidating a session that was replaced since")
-		return
-	}
-	// Disconnect first: it ends libgm's session generation, so that no request still in flight can change
-	// the credentials (e.g. install rotated cookies) after the check below or bring back the ones dropped.
-	gc.disconnect()
-	// Not ctx: the disconnect above cancels the connection's context, and what follows has to be saved.
-	saveCtx, cancel := context.WithTimeout(log.WithContext(gc.Main.br.BackgroundCtx), 30*time.Second)
-	defer cancel()
-	if ref.cookieVersion != nil && ref.session.CookiesVersion() != *ref.cookieVersion {
-		// The polling gave up, but the session has other cookies by now: connect again to check them. A
-		// response that installed them after the disconnect stopped the session saver had its cookie update
-		// event dropped, so save them here, or the database keeps the rejected ones for the next start.
-		log.Info().Msg("Not dropping cookies that changed since Google rejected them, reconnecting")
-		if err := gc.saveLogin(saveCtx); err != nil {
-			log.Err(err).Msg("Failed to save the newer cookies before reconnecting")
-		}
-		go gc.reconnect(gc.UserLogin.Log.WithContext(gc.Main.br.BackgroundCtx))
-		return
-	}
-	if gc.Meta.Session.IsGoogleAccount() && deleteCookies && (state.Error == GMLoggedOut401 || state.Error == GMLoggedOutInvalidCreds) {
-		state.Error = GMNotLoggedInCanReauth
-	}
+func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeState, deletePairing, deleteCookies bool) {
+	// Disconnect first, so that a request still in flight can't bring back the credentials dropped below.
+	gc.Disconnect()
 	if deletePairing && deleteCookies {
 		gc.Meta.Session = nil
 	} else if deletePairing {
@@ -607,9 +536,9 @@ func (gc *GMClient) invalidateSession(ctx context.Context, ref sessionRef, state
 	} else {
 		panic(fmt.Errorf("invalid invalidateSession call with both deletePairing and deleteCookies set to false"))
 	}
-	// The invalidation has to be saved, or a restart would load the dropped credentials again.
-	if err := gc.saveLogin(saveCtx); err != nil {
-		log.Err(err).Msg("Failed to save user login after invalidating session")
+	err := gc.UserLogin.Save(ctx)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to save user login after invalidating session")
 	}
 	if deletePairing {
 		gc.Client = nil
@@ -630,9 +559,9 @@ func (gc *GMClient) checkPairedPhone() {
 		return
 	}
 	log := gc.UserLogin.Log.With().Str("action", "check paired phone").Logger()
-	ctx := log.WithContext(gc.sessionContext())
+	ctx := log.WithContext(gc.Main.br.BackgroundCtx)
 	gc.Meta.PhoneCheckedAt = jsontime.UnixNow()
-	if err := gc.saveLogin(ctx); err != nil {
+	if err := gc.UserLogin.Save(ctx); err != nil {
 		log.Err(err).Msg("Failed to save paired phone check time")
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 1*time.Minute)
@@ -646,7 +575,7 @@ func (gc *GMClient) checkPairedPhone() {
 		log.Debug().Msg("Paired phone is no longer registered, but the phone responded or the client was replaced")
 	} else {
 		log.Warn().Msg("Paired phone is no longer registered on the Google account")
-		gc.invalidateSession(ctx, sessionRef{session: cli.AuthData}, status.BridgeState{
+		gc.invalidateSession(ctx, status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      GMPairedPhoneGone,
 			UserAction: status.UserActionRelogin,
@@ -672,7 +601,7 @@ func (gc *GMClient) hackyResetActive() {
 		if !gc.ready && gc.PhoneResponding && gc.Client != nil {
 			gc.UserLogin.Log.Warn().Msg("Client is still not ready, reconnecting")
 			gc.ResetClient()
-			gc.reconnect(gc.UserLogin.Log.WithContext(context.TODO()))
+			gc.Connect(gc.UserLogin.Log.WithContext(context.TODO()))
 		}
 	}
 }
