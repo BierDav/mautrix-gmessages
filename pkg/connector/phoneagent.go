@@ -294,7 +294,9 @@ func (gc *GMClient) checkSIMMismatch(ctx context.Context, evt *phoneagent.SMSEve
 func (gc *GMClient) resyncMissedSMS(ctx context.Context, evt *phoneagent.SMSEvent) {
 	cli := gc.Client
 	agent := gc.Main.phoneAgent
-	if cli == nil || agent == nil || !gc.PhoneResponding {
+	// Like the regular resync: nothing while the session is down, retrying auth or inactive.
+	if cli == nil || agent == nil || !gc.ready || !gc.PhoneResponding ||
+		gc.longPollingError != nil || gc.browserInactiveType != "" {
 		return
 	}
 	log := zerolog.Ctx(ctx).With().
