@@ -525,10 +525,10 @@ func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (str
 	}
 	ukey2ClientKey := doHKDF(ps.NextKey, encryptionKeyInfo, []byte("client"))
 	ukey2ServerKey := doHKDF(ps.NextKey, encryptionKeyInfo, []byte("server"))
+	var aesKey, hmacKey []byte
 	switch ps.ServerInit.GetConfirmedKeyDerivationVersion() {
 	case 0:
-		c.AuthData.RequestCrypto.AESKey = ukey2ClientKey
-		c.AuthData.RequestCrypto.HMACKey = ukey2ServerKey
+		aesKey, hmacKey = ukey2ClientKey, ukey2ServerKey
 	case 1:
 		concattedUkeys := make([]byte, 3*32)
 		copy(concattedUkeys[0:32], encryptionKeyInfo)
@@ -540,14 +540,18 @@ func (c *Client) FinishGaiaPairing(ctx context.Context, ps *PairingSession) (str
 			copy(concattedUkeys[64:96], ukey2ClientKey)
 		}
 		concattedHash := sha256.Sum256(concattedUkeys)
-		c.AuthData.RequestCrypto.AESKey = doHKDF(concattedHash[:], []byte("Ditto salt 1"), []byte("Ditto info 1"))
-		c.AuthData.RequestCrypto.HMACKey = doHKDF(concattedHash[:], []byte("Ditto salt 2"), []byte("Ditto info 2"))
+		aesKey = doHKDF(concattedHash[:], []byte("Ditto salt 1"), []byte("Ditto info 1"))
+		hmacKey = doHKDF(concattedHash[:], []byte("Ditto salt 2"), []byte("Ditto info 2"))
 	default:
 		return "", fmt.Errorf("unsupported key derivation version %d", ps.ServerInit.GetConfirmedKeyDerivationVersion())
 	}
+	c.AuthData.lock.Lock()
+	c.AuthData.RequestCrypto.AESKey = aesKey
+	c.AuthData.RequestCrypto.HMACKey = hmacKey
 	c.AuthData.PairingID = ps.UUID
 	c.AuthData.DestPhoneID = ps.DestRegDevice.UnknownTS
-	return fmt.Sprintf("%s/%d", c.AuthData.Mobile.GetSourceID(), cmp.Or(ps.DestRegDevice.UnknownTS, ps.DestRegDevice.UnknownInt)), nil
+	c.AuthData.lock.Unlock()
+	return fmt.Sprintf("%s/%d", c.AuthData.mobileDevice().GetSourceID(), cmp.Or(ps.DestRegDevice.UnknownTS, ps.DestRegDevice.UnknownInt)), nil
 }
 
 func byteHash(bytes []byte) (out int32) {

@@ -26,7 +26,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
@@ -273,7 +272,7 @@ func (gl *GoogleLoginProcess) Start(ctx context.Context) (*bridgev2.LoginStep, e
 func (gl *GoogleLoginProcess) StartWithOverride(ctx context.Context, override *bridgev2.UserLogin) (*bridgev2.LoginStep, error) {
 	meta := override.Metadata.(*UserLoginMetadata)
 	// Only allow reauth if the target login has crypto keys and was signed in with Google.
-	if meta != nil && meta.Session != nil && meta.Session.TachyonAuthToken != nil && meta.Session.PairingID != uuid.Nil && meta.Session.Mobile != nil {
+	if meta != nil && meta.Session != nil && meta.Session.HasPairing() {
 		gl.Override = override
 	} else if meta != nil && meta.Session != nil && meta.Session.HasCookies() {
 		step, err := gl.submitWithAuthData(ctx, meta.Session.CopyForRepair(), true)
