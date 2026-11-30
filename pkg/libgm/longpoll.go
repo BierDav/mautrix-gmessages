@@ -482,6 +482,7 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 	}
 
 	errorCount := 1
+	invalidStreams := 0
 	var disconnectedAt time.Time
 	for c.listenID.Load() == listenID {
 		err := c.refreshAuthTokenOpts(ctx, nil, false)
@@ -616,6 +617,7 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 		streamValid := false
 		onValid := func() {
 			streamValid = true
+			invalidStreams = 0
 			if c.authFailures.reset() {
 				log.Info().Msg("Long polling accepted the credentials again")
 			}
@@ -636,15 +638,22 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 		if !streamValid && c.listenID.Load() == listenID {
 			// Not a long polling stream (e.g. a sign-in page, or a stream that broke before its first message):
 			// back off like after any other error instead of polling again at once. It doesn't count as an
-			// auth failure, but it doesn't reset them either, so rejections in between still add up.
+			// auth failure, but it doesn't reset them either, so rejections in between still add up. It's
+			// never fatal on its own: Google didn't reject the credentials, so the cookies are kept.
 			errorCount++
-			sleep := time.Duration(errorCount+1) * invalidStreamBackoff
+			invalidStreams++
+			sleep := invalidStreamDelay(errorCount)
 			if loggedIn {
-				c.triggerEvent(&events.ListenTemporaryError{Error: fmt.Errorf("%w (status %d)", errInvalidLongPollStream, resp.StatusCode)})
+				err := errInvalidLongPollStream
+				if invalidStreams >= invalidStreamsReported {
+					err = fmt.Errorf("%w: %d responses in a row without a valid stream", ErrLongPollStreamInvalid, invalidStreams)
+				}
+				c.triggerEvent(&events.ListenTemporaryError{Error: err})
 			}
 			log.Warn().
 				Int("status_code", resp.StatusCode).
 				Str("content_type", resp.Header.Get("Content-Type")).
+				Int("invalid_streams", invalidStreams).
 				Stringer("retry_in", sleep).
 				Msg("Long polling response wasn't a valid stream, retrying in a while")
 			select {
@@ -659,9 +668,26 @@ func (c *Client) doLongPoll(ctx context.Context, loggedIn, background bool, onFi
 
 var errInvalidLongPollStream = errors.New("long polling response wasn't a valid stream")
 
-// invalidStreamBackoff times (the number of errors in a row + 1) is the wait after a response that wasn't a
-// valid long polling stream. It's a variable so that tests can shorten it.
-var invalidStreamBackoff = 5 * time.Second
+// ErrLongPollStreamInvalid is wrapped by the ListenTemporaryError sent once invalidStreamsReported long
+// polling responses in a row (without a valid stream in between) weren't a valid stream, e.g. because Google
+// keeps answering with a sign-in page. The client keeps retrying and doesn't drop the credentials.
+var ErrLongPollStreamInvalid = errors.New("google keeps answering long polling without a valid stream")
+
+// invalidStreamsReported is the number of invalid long polling responses in a row after which the temporary
+// error wraps ErrLongPollStreamInvalid.
+const invalidStreamsReported = 3
+
+// invalidStreamBackoff times (the number of errors in a row + 1), up to invalidStreamMaxBackoff, is the wait
+// after a response that wasn't a valid long polling stream. They're variables so that tests can shorten them.
+var (
+	invalidStreamBackoff    = 5 * time.Second
+	invalidStreamMaxBackoff = 5 * time.Minute
+)
+
+// invalidStreamDelay is the wait after an invalid long polling response when errorCount errors happened in a row.
+func invalidStreamDelay(errorCount int) time.Duration {
+	return min(time.Duration(errorCount+1)*invalidStreamBackoff, invalidStreamMaxBackoff)
+}
 
 // readLongPoll reads a long polling stream until it ends. onValid is called once, when the stream turned
 // out to be valid: after the first message or after an empty stream's end marker.
