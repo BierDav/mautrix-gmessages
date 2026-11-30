@@ -18,6 +18,8 @@ package phoneagent
 
 import (
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -53,13 +55,43 @@ type SeenMessage struct {
 	Protocol string
 	// ParticipantHashes are h(number) of the conversation's other participants.
 	ParticipantHashes []string
+	// Sub is the Android subscription ID of the SIM the message went through, if known (> 0).
+	// Google Messages names the SIM of outgoing messages only.
+	Sub int
 }
 
-// Matches says whether the SMS event describes the received message.
+// RowKey identifies the provider row an SMS event is about. The phone may send several events
+// for one row (e.g. pending, then complete), which all keep the row's kind, date and addresses.
+func RowKey(evt *SMSEvent) string {
+	addrs := slices.Clone(evt.Addrs)
+	slices.Sort(addrs)
+	return evt.Kind + "|" + strconv.FormatInt(evt.At, 10) + "|" + strings.Join(addrs, ",")
+}
+
+// kindMatches says whether a message Google Messages delivered with the given protocol can be the
+// provider row of the given kind.
+func kindMatches(kind, protocol string) bool {
+	switch {
+	case protocol == ProtocolRCS:
+		// RCS isn't in the provider
+		return false
+	case protocol == "":
+		return true
+	case kind == ProtocolSMS || kind == ProtocolMMS:
+		return kind == protocol
+	default:
+		return true
+	}
+}
+
+// Matches says whether the SMS event describes the received message: same direction, kind (SMS or
+// MMS), SIM (when both sides know it), participants, and a date within MatchTolerance.
 func Matches(evt *SMSEvent, msg *SeenMessage) bool {
 	if (evt.Dir == DirOut) != msg.Outgoing {
 		return false
-	} else if msg.Protocol == ProtocolRCS {
+	} else if !kindMatches(evt.Kind, msg.Protocol) {
+		return false
+	} else if evt.Sub > 0 && msg.Sub > 0 && evt.Sub != msg.Sub {
 		return false
 	}
 	diff := msg.Timestamp.Sub(evt.AtTime())
@@ -108,21 +140,33 @@ func ShouldCheck(evt *SMSEvent, now time.Time) bool {
 }
 
 type pendingSMS struct {
+	key        string
 	evt        *SMSEvent
 	receivedAt time.Time
 }
 
 // Matcher pairs SMS events from the phone with messages received from Google Messages, and reports
-// the SMS events that stay unmatched for MissedAfter. It's safe for concurrent use.
+// the SMS events that stay unmatched for MissedAfter. Events are keyed by provider row (RowKey):
+// further events about a row that is pending update it, and events about a row that was already
+// matched or reported are ignored. It's safe for concurrent use.
 type Matcher struct {
 	lock     sync.Mutex
 	seen     []*SeenMessage
 	knownIDs map[string]time.Time
-	pending  []pendingSMS
+	pending  []*pendingSMS
+	// done holds the rows that were matched or reported missed, and when.
+	done map[string]time.Time
 }
 
 func NewMatcher() *Matcher {
 	return &Matcher{}
+}
+
+func (m *Matcher) markDone(key string, now time.Time) {
+	if m.done == nil {
+		m.done = make(map[string]time.Time)
+	}
+	m.done[key] = now
 }
 
 // AddSeen records a message received from Google Messages and returns the pending SMS event it
@@ -143,10 +187,11 @@ func (m *Matcher) AddSeen(msg *SeenMessage, now time.Time) *SMSEvent {
 		}
 		m.knownIDs[msg.MessageID] = now
 	}
-	defer m.pruneSeen(now)
+	defer m.prune(now)
 	for i, p := range m.pending {
 		if Matches(p.evt, msg) {
 			m.pending = slices.Delete(m.pending, i, i+1)
+			m.markDone(p.key, now)
 			return p.evt
 		}
 	}
@@ -154,7 +199,7 @@ func (m *Matcher) AddSeen(msg *SeenMessage, now time.Time) *SMSEvent {
 	return nil
 }
 
-func (m *Matcher) pruneSeen(now time.Time) {
+func (m *Matcher) prune(now time.Time) {
 	cut := 0
 	for cut < len(m.seen) && (now.Sub(m.seen[cut].Timestamp) > seenRetention || len(m.seen)-cut > maxSeen) {
 		cut++
@@ -167,25 +212,44 @@ func (m *Matcher) pruneSeen(now time.Time) {
 			delete(m.knownIDs, id)
 		}
 	}
+	for key, at := range m.done {
+		if now.Sub(at) > MaxSMSAge {
+			delete(m.done, key)
+		}
+	}
 }
 
-// AddSMS records an SMS event. If it isn't checked (see ShouldCheck), it returns (false, nil). If it
-// matches a message already received, it returns (false, that message). Otherwise it becomes
-// pending and AddSMS returns (true, nil).
+// AddSMS records an SMS event. If it isn't checked (see ShouldCheck), or it's about a row that was
+// already matched or reported, it returns (false, nil). If it matches a message already received, it
+// returns (false, that message). Otherwise the row is pending (an event about a row that is already
+// pending replaces the earlier one) and AddSMS returns (true, nil).
 func (m *Matcher) AddSMS(evt *SMSEvent, now time.Time) (pending bool, matched *SeenMessage) {
 	if !ShouldCheck(evt, now) {
 		return false, nil
 	}
+	key := RowKey(evt)
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	defer m.prune(now)
+	if _, done := m.done[key]; done {
+		return false, nil
+	}
+	for _, p := range m.pending {
+		if p.key == key {
+			// A status update of a row that is still waiting for its message
+			p.evt = evt
+			return true, nil
+		}
+	}
 	for i, msg := range m.seen {
 		if Matches(evt, msg) {
-			// One message matches one event
+			// One message matches one row
 			m.seen = slices.Delete(m.seen, i, i+1)
+			m.markDone(key, now)
 			return false, msg
 		}
 	}
-	m.pending = append(m.pending, pendingSMS{evt: evt, receivedAt: now})
+	m.pending = append(m.pending, &pendingSMS{key: key, evt: evt, receivedAt: now})
 	return true, nil
 }
 
@@ -194,9 +258,10 @@ func (m *Matcher) TakeMissed(now time.Time) []*SMSEvent {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 	var missed []*SMSEvent
-	m.pending = slices.DeleteFunc(m.pending, func(p pendingSMS) bool {
+	m.pending = slices.DeleteFunc(m.pending, func(p *pendingSMS) bool {
 		if now.Sub(p.receivedAt) >= MissedAfter {
 			missed = append(missed, p.evt)
+			m.markDone(p.key, now)
 			return true
 		}
 		return false
