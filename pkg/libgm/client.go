@@ -224,15 +224,16 @@ type Client struct {
 
 	conversationsFetchedOnce bool
 
+	// authFailures is the auth recovery state of the current session. It's reset on every connect and
+	// disconnect, so a session that gave up doesn't take its spent budget into a new login.
 	authFailures authFailureTracker
 	// authRefreshSem serializes credential refreshes after a rejection. It's a channel rather than a mutex
 	// so that waiting for it respects the caller's context. It guards lastAuthRefresh*.
 	authRefreshSem        chan struct{}
 	lastAuthRefresh       time.Time
 	lastAuthRefreshResult authRefreshResult
-	// verifyAccount is set when the session was connected with a config that had no account email. The long
-	// polling loop then confirms the session with the bounded auth recovery before it polls.
-	verifyAccount atomic.Bool
+	// lastAuthRefreshEpoch is the authFailures epoch of lastAuthRefreshResult, which is only shared within it.
+	lastAuthRefreshEpoch uint64
 
 	// sessionGen changes when the client is disconnected. Credentials that a request brings back (a refreshed
 	// token, new cookies) are only stored, and the events about them only sent, if the generation is still
@@ -360,6 +361,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err := c.checkLoggedIn(); err != nil {
 		return err
 	}
+	c.authFailures.resetSession(false)
 
 	// Refresh the auth token here rather than leaving it to the long polling loop, so that
 	// callers connecting for the first time (i.e. right after logging in) find out about
@@ -389,7 +391,7 @@ func (c *Client) ConnectWithAuthRecovery(ctx context.Context) error {
 		return err
 	}
 	noEmail := c.AuthData.IsGoogleAccount() && c.Config != nil && c.Config.GetDeviceInfo().GetEmail() == ""
-	c.verifyAccount.Store(noEmail)
+	c.authFailures.resetSession(noEmail)
 	err := c.refreshAuthTokenOpts(ctx, nil, false)
 	if errors.Is(err, events.ErrRequestedEntityNotFound) {
 		return fmt.Errorf("failed to refresh auth token: %w", err)
@@ -480,6 +482,7 @@ func (c *Client) Disconnect() {
 	}
 	c.endSessionGen()
 	c.closeLongPolling()
+	c.authFailures.resetSession(false)
 	c.sessionHandler.stopAckInterval()
 	// Fail any requests that are still waiting for a response from the phone:
 	// the responses are delivered over the long polling connection, so they can

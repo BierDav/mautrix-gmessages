@@ -51,42 +51,109 @@ var (
 	minAuthRefreshInterval = 20 * time.Second
 )
 
-// authFailureTracker counts consecutive authentication failures and decides when to give up.
+// authFailureKind is what one check after a rejection showed.
+type authFailureKind int
+
+const (
+	// authFailureRejected: Google rejected a request (HTTP 401/403), but the refresh after it worked or was
+	// already counted. It counts toward the time-only give-up rule.
+	authFailureRejected authFailureKind = iota
+	// authFailureRefreshRejected: Google rejected the refresh too (401/403, or a config without account email).
+	// It counts toward both give-up rules.
+	authFailureRefreshRejected
+	// authFailureUnconfirmed: the check couldn't reach a verdict (a network error, a 5xx, or nothing new since
+	// the last check). It only lengthens the backoff: it neither spends the give-up budget nor starts the
+	// give-up window, because deleting cookies Google never rejected is worse than retrying.
+	authFailureUnconfirmed
+)
+
+// authFailureTracker counts consecutive authentication failures and decides when to give up. It belongs to one
+// session: resetSession (on connect and disconnect) forgets everything and starts a new epoch, so that a check
+// that started before can't count toward the new session.
 type authFailureTracker struct {
 	lock         sync.Mutex
 	failures     int
 	rejections   int
+	unconfirmed  int
 	firstFailure time.Time
+	// verifyAccount is set when the session was connected with a config that had no account email. The long
+	// polling loop then confirms the session with the bounded auth recovery before it polls.
+	verifyAccount bool
+	epoch         uint64
 }
 
-// record registers a failure at now. rejected is whether the credential refresh was rejected as well.
-// It returns whether to give up and, if not, how long to wait before retrying.
-func (t *authFailureTracker) record(now time.Time, rejected bool) (giveUp bool, backoff time.Duration) {
+// record registers a failure of the given kind at now for the session epoch. It returns whether to give up
+// and, if not, how long to wait before retrying. stale is set (and nothing recorded) if the session was reset
+// since epoch.
+func (t *authFailureTracker) record(epoch uint64, now time.Time, kind authFailureKind) (giveUp bool, backoff time.Duration, stale bool) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
-	if t.failures == 0 {
-		t.firstFailure = now
+	if epoch != t.epoch {
+		return false, 0, true
 	}
-	t.failures++
-	if rejected {
-		t.rejections++
+	if kind == authFailureUnconfirmed {
+		t.unconfirmed++
+	} else {
+		if t.failures == 0 {
+			t.firstFailure = now
+		}
+		t.failures++
+		if kind == authFailureRefreshRejected {
+			t.rejections++
+		}
+		elapsed := now.Sub(t.firstFailure)
+		giveUp = (t.rejections >= authGiveUpRejections && elapsed >= authGiveUpRejectedWindow) ||
+			(t.failures >= authGiveUpRejections && elapsed >= authGiveUpWindow)
 	}
-	elapsed := now.Sub(t.firstFailure)
-	giveUp = (t.rejections >= authGiveUpRejections && elapsed >= authGiveUpRejectedWindow) ||
-		(t.failures >= authGiveUpRejections && elapsed >= authGiveUpWindow)
-	backoff = authRetryBackoff[min(t.failures, len(authRetryBackoff))-1]
+	backoff = authRetryBackoff[min(t.failures+t.unconfirmed, len(authRetryBackoff))-1]
 	return
 }
 
-// reset forgets all failures. It returns whether there were any.
+// reset forgets all failures after the credentials were accepted. It returns whether there were any.
 func (t *authFailureTracker) reset() bool {
 	t.lock.Lock()
 	defer t.lock.Unlock()
-	hadFailures := t.failures > 0
+	hadFailures := t.failures > 0 || t.unconfirmed > 0
 	t.failures = 0
 	t.rejections = 0
+	t.unconfirmed = 0
 	t.firstFailure = time.Time{}
 	return hadFailures
+}
+
+// resetSession forgets everything about the previous session (failures, the account check, cached refresh
+// results, see currentEpoch) for a new connection or credentials. verifyAccount is whether the new session
+// must confirm its account before polling.
+func (t *authFailureTracker) resetSession(verifyAccount bool) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	t.failures = 0
+	t.rejections = 0
+	t.unconfirmed = 0
+	t.firstFailure = time.Time{}
+	t.verifyAccount = verifyAccount
+	t.epoch++
+}
+
+func (t *authFailureTracker) currentEpoch() uint64 {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	return t.epoch
+}
+
+func (t *authFailureTracker) needsAccountCheck() bool {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	return t.verifyAccount
+}
+
+// accountConfirmed clears the account check if the session is still the one of epoch.
+func (t *authFailureTracker) accountConfirmed(epoch uint64) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	if epoch == t.epoch {
+		t.verifyAccount = false
+	}
 }
 
 func (t *authFailureTracker) snapshot() (failures, rejections int, firstFailure time.Time) {
@@ -126,7 +193,8 @@ func isAuthRejection(err error) bool {
 
 // refreshAfterAuthRejection refreshes the credentials after Google rejected a request: it asks Google to
 // rotate the session cookies (best effort), forces a tachyon token refresh, and for Google accounts checks
-// that the cookies are still signed in to an account. Concurrent and closely spaced calls share one refresh.
+// that the cookies are still signed in to an account. Concurrent and closely spaced calls share one refresh,
+// but never across sessions: a result from before the last connect or disconnect isn't reused.
 func (c *Client) refreshAfterAuthRejection(ctx context.Context) authRefreshResult {
 	select {
 	case c.authRefreshSem <- struct{}{}:
@@ -134,7 +202,8 @@ func (c *Client) refreshAfterAuthRejection(ctx context.Context) authRefreshResul
 		return authRefreshResult{err: ctx.Err()}
 	}
 	defer func() { <-c.authRefreshSem }()
-	if !c.lastAuthRefresh.IsZero() && time.Since(c.lastAuthRefresh) < minAuthRefreshInterval {
+	epoch := c.authFailures.currentEpoch()
+	if c.lastAuthRefreshEpoch == epoch && !c.lastAuthRefresh.IsZero() && time.Since(c.lastAuthRefresh) < minAuthRefreshInterval {
 		res := c.lastAuthRefreshResult
 		res.cached = true
 		return res
@@ -142,6 +211,11 @@ func (c *Client) refreshAfterAuthRejection(ctx context.Context) authRefreshResul
 	res := c.doRefreshAfterAuthRejection(ctx)
 	c.lastAuthRefresh = time.Now()
 	c.lastAuthRefreshResult = res
+	c.lastAuthRefreshEpoch = epoch
+	if res.ok() {
+		// The config had the account email again (or this isn't a Google account session).
+		c.authFailures.accountConfirmed(epoch)
+	}
 	return res
 }
 
@@ -179,18 +253,37 @@ func (c *Client) doRefreshAfterAuthRejection(ctx context.Context) (res authRefre
 			log.Warn().Msg("Config has no account email after an authentication error, the cookies may be signed out")
 			return
 		}
-		c.verifyAccount.Store(false)
 	}
 	log.Info().Msg("Refreshed credentials after an authentication error")
 	return
 }
 
-// handleListenAuthFailure handles Google rejecting the long polling request or its token refresh. It
-// refreshes the credentials and returns true after waiting out the backoff if the long polling loop should
-// retry, or false if it should stop (after sending ListenFatalError if the session is gone). listenID is the
-// loop's ID: once the loop was stopped (e.g. by Disconnect), it returns false without sending events.
-func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, loggedIn, background bool, cause error) bool {
+// classifyAuthCheck says what a check after cause showed. accountCheck is set when cause is a config without
+// account email rather than a rejected request.
+func classifyAuthCheck(res authRefreshResult, accountCheck bool) authFailureKind {
+	switch {
+	case res.rejected && !res.cached:
+		return authFailureRefreshRejected
+	case res.err != nil && !res.rejected:
+		// A network error or a 5xx: Google didn't say anything about the credentials.
+		return authFailureUnconfirmed
+	case accountCheck:
+		// A rejection shared from a refresh moments ago, which was already counted when it happened.
+		return authFailureUnconfirmed
+	default:
+		// The request itself was rejected, even if the refresh worked.
+		return authFailureRejected
+	}
+}
+
+// handleListenAuthFailure handles Google rejecting the long polling request or its token refresh, or
+// (accountCheck) a config without account email at connect. It refreshes the credentials and returns true if
+// the long polling loop should retry (after waiting out the backoff, unless the check confirmed the account),
+// or false if it should stop (after sending ListenFatalError if the session is gone). listenID is the loop's
+// ID: once the loop was stopped (e.g. by Disconnect), it returns false without sending events.
+func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, loggedIn, background, accountCheck bool, cause error) bool {
 	log := zerolog.Ctx(ctx)
+	epoch := c.authFailures.currentEpoch()
 	res := c.refreshAfterAuthRejection(ctx)
 	if c.listenID.Load() != listenID {
 		log.Debug().Msg("Long polling was stopped while refreshing credentials")
@@ -203,8 +296,16 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 		}
 		return false
 	}
-	// A cached result is a refresh that was already counted, so only fresh rejections count toward giving up.
-	giveUp, backoff := c.authFailures.record(time.Now(), res.rejected && !res.cached)
+	if accountCheck && res.ok() {
+		log.Info().Msg("Config has the account email again, polling")
+		return true
+	}
+	kind := classifyAuthCheck(res, accountCheck)
+	giveUp, backoff, stale := c.authFailures.record(epoch, time.Now(), kind)
+	if stale {
+		log.Debug().Msg("Session was reset while refreshing credentials")
+		return false
+	}
 	failures, rejections, firstFailure := c.authFailures.snapshot()
 	if giveUp {
 		log.Error().
@@ -220,9 +321,10 @@ func (c *Client) handleListenAuthFailure(ctx context.Context, listenID int64, lo
 	}
 	log.Warn().
 		Err(cause).
+		AnErr("refresh_error", res.err).
 		Int("failures", failures).
 		Int("refresh_rejections", rejections).
-		Bool("refresh_ok", res.ok()).
+		Bool("counted", kind != authFailureUnconfirmed).
 		Stringer("retry_in", backoff).
 		Msg("Google rejected the credentials, retrying after refreshing them")
 	if loggedIn {

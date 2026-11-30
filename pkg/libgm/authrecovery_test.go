@@ -40,7 +40,7 @@ func TestAuthFailureTrackerBackoff(t *testing.T) {
 	now := time.Now()
 	want := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 3 * time.Minute, 3 * time.Minute}
 	for i, w := range want {
-		giveUp, backoff := tr.record(now, false)
+		giveUp, backoff, _ := tr.record(0, now, authFailureRejected)
 		if giveUp {
 			t.Fatalf("failure %d: gave up without any time passing", i+1)
 		}
@@ -54,7 +54,7 @@ func TestAuthFailureTrackerBackoff(t *testing.T) {
 	if tr.reset() {
 		t.Error("second reset reported failures")
 	}
-	if _, backoff := tr.record(now, false); backoff != want[0] {
+	if _, backoff, _ := tr.record(0, now, authFailureRejected); backoff != want[0] {
 		t.Errorf("backoff after reset %s, want %s", backoff, want[0])
 	}
 }
@@ -64,12 +64,12 @@ func TestAuthFailureTrackerGivesUpOnlyAfterRepeatedRejectionsOverTheWindow(t *te
 	start := time.Now()
 	// Rejections in quick succession are not enough...
 	for i := 0; i < 10; i++ {
-		if giveUp, _ := tr.record(start.Add(time.Duration(i)*time.Second), true); giveUp {
+		if giveUp, _, _ := tr.record(0, start.Add(time.Duration(i)*time.Second), authFailureRefreshRejected); giveUp {
 			t.Fatalf("gave up after %d rejections within %ds", i+1, i)
 		}
 	}
 	// ...but once the window has passed, they are.
-	if giveUp, _ := tr.record(start.Add(authGiveUpRejectedWindow), true); !giveUp {
+	if giveUp, _, _ := tr.record(0, start.Add(authGiveUpRejectedWindow), authFailureRefreshRejected); !giveUp {
 		t.Fatal("didn't give up after repeated rejections over the window")
 	}
 }
@@ -78,8 +78,8 @@ func TestAuthFailureTrackerNeedsRepeatedRejections(t *testing.T) {
 	var tr authFailureTracker
 	start := time.Now()
 	// One failure long ago and one now: the window has passed but there were too few rejections.
-	tr.record(start, true)
-	if giveUp, _ := tr.record(start.Add(authGiveUpRejectedWindow+time.Minute), true); giveUp {
+	tr.record(0, start, authFailureRefreshRejected)
+	if giveUp, _, _ := tr.record(0, start.Add(authGiveUpRejectedWindow+time.Minute), authFailureRefreshRejected); giveUp {
 		t.Fatal("gave up after only two rejections")
 	}
 }
@@ -88,14 +88,14 @@ func TestAuthFailureTrackerGivesUpAfterHardWindowWithoutRejections(t *testing.T)
 	var tr authFailureTracker
 	start := time.Now()
 	for i := 0; i < authGiveUpRejections; i++ {
-		if giveUp, _ := tr.record(start.Add(time.Duration(i)*time.Minute), false); giveUp {
+		if giveUp, _, _ := tr.record(0, start.Add(time.Duration(i)*time.Minute), authFailureRejected); giveUp {
 			t.Fatalf("gave up after %d transient failures", i+1)
 		}
 	}
-	if giveUp, _ := tr.record(start.Add(authGiveUpRejectedWindow), false); giveUp {
+	if giveUp, _, _ := tr.record(0, start.Add(authGiveUpRejectedWindow), authFailureRejected); giveUp {
 		t.Fatal("gave up after the rejected window although the refresh was never rejected")
 	}
-	if giveUp, _ := tr.record(start.Add(authGiveUpWindow), false); !giveUp {
+	if giveUp, _, _ := tr.record(0, start.Add(authGiveUpWindow), authFailureRejected); !giveUp {
 		t.Fatal("didn't give up after the hard window")
 	}
 }
@@ -140,7 +140,9 @@ func newFakeGoogle(t *testing.T) *fakeGoogle {
 }
 
 func (f *fakeGoogle) handle(url string, fn func(req *http.Request, n int) *http.Response) {
+	f.lock.Lock()
 	f.handlers[url] = fn
+	f.lock.Unlock()
 }
 
 func (f *fakeGoogle) count(url string) int {
