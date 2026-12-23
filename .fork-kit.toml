@@ -1,0 +1,130 @@
+# fork-kit (https://github.com/BierDav/fork-kit) keeps this fork merged with
+# upstream main through one sync pull request. See docs/fork.md.
+# The sync runs centrally (BierDav/fork-kit, sync-forks.yml); this repository
+# holds no App key and runs only the guard (.github/workflows/fork-kit.yml).
+
+[upstream]
+url = "https://github.com/mautrix/gmessages.git"
+# Upstream tags rarely (v0.YYMM.0) and production ran main HEAD before the
+# fork existed, so the fork follows main.
+track = "branch:main"
+
+[fork]
+branch = "patched"
+
+[ledger]
+ignore = [
+  ".fork-kit.toml",
+  ".github/workflows/fork-kit.yml",
+  ".github/workflows/fork-release.yml",
+  "docs/fork.md",
+]
+
+[[patch]]
+id = "auth-recovery"
+summary = "A 401 on long polling or a request is retried after refreshing the credentials (cookie rotation, tachyon token, config probe); the session is declared logged out only after the refresh is rejected repeatedly over a bounded window"
+paths = [
+  "pkg/libgm/authrecovery.go",
+  "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/cookies.go",
+  "pkg/libgm/client.go",
+  "pkg/libgm/http.go",
+  "pkg/libgm/longpoll.go",
+  "pkg/libgm/session_handler.go",
+  "pkg/libgm/util/paths.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/handlegmessages.go",
+]
+tests = ["pkg/libgm/authrecovery_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "persist-cookies"
+summary = "Cookies Google changes on any response are merged (deletions ignored) and saved to the login within seconds and on disconnect, so a restart never resumes with stale cookies"
+paths = [
+  "pkg/libgm/client.go",
+  "pkg/libgm/cookies.go",
+  "pkg/libgm/cookies_test.go",
+  "pkg/libgm/events/cookies.go",
+  "pkg/connector/sessionsave.go",
+  "pkg/connector/client.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/login.go",
+]
+tests = ["pkg/libgm/cookies_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "reactivation"
+summary = "set-active command and network.auto_reactivate (default true): take the web session back after Messages was opened elsewhere, with doubling backoff and a stop after 8 takeovers in a row so two bridges can't ping-pong"
+paths = [
+  "pkg/connector/reactivate.go",
+  "pkg/connector/reactivate_test.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/client.go",
+  "pkg/connector/config.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/example-config.yaml",
+  "pkg/connector/handlegmessages.go",
+]
+tests = ["pkg/connector/reactivate_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "tombstone-notices"
+summary = "Bridge every tombstone as m.notice with generated text; bridge_tombstones: all|protocol|none"
+paths = [
+  "pkg/connector/tombstone.go",
+  "pkg/connector/tombstone_test.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/config.go",
+  "pkg/connector/config_test.go",
+  "pkg/connector/example-config.yaml",
+  "docs/sims-and-phone-agent.md",
+]
+tests = ["pkg/connector/tombstone_test.go", "pkg/connector/config_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "multi-sim"
+summary = "SIM fallback with notice, room SIM in topic and m.bridge, sim command, SIM on start-chat, split_dms_by_sim"
+paths = [
+  "pkg/connector/simselect.go",
+  "pkg/connector/simselect_test.go",
+  "pkg/connector/sim.go",
+  "pkg/connector/commands.go",
+  "pkg/connector/dbmeta.go",
+  "pkg/connector/client.go",
+  "pkg/connector/chatinfo.go",
+  "pkg/connector/chatsync.go",
+  "pkg/connector/chatsync_test.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/handlematrix.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/startchat.go",
+  "pkg/connector/config.go",
+  "pkg/connector/example-config.yaml",
+  "docs/sims-and-phone-agent.md",
+]
+tests = ["pkg/connector/simselect_test.go", "pkg/connector/chatsync_test.go"]
+upstream = "none"
+
+[[patch]]
+id = "phone-agent"
+summary = "Optional link with the phone agent (Prism) over ntfy: SIM labels, missed-SMS resync, health, bridge state"
+paths = [
+  "pkg/phoneagent/**",
+  "pkg/connector/phoneagent.go",
+  "pkg/connector/phoneagent_test.go",
+  "pkg/connector/bridgestate.go",
+  "pkg/connector/backfill.go",
+  "pkg/connector/client.go",
+  "pkg/connector/connector.go",
+  "pkg/connector/handlegmessages.go",
+  "pkg/connector/config.go",
+  "pkg/connector/example-config.yaml",
+  "docs/sims-and-phone-agent.md",
+]
+tests = ["pkg/phoneagent/phoneagent_test.go", "pkg/phoneagent/agent_test.go", "pkg/connector/phoneagent_test.go"]
+upstream = "none"

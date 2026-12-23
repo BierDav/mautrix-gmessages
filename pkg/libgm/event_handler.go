@@ -251,12 +251,13 @@ func (c *Client) deduplicateUpdate(id string, msg *IncomingRPCMessage) bool {
 func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 	msg, err := c.decryptInternalMessage(rawMsg)
 	if err != nil {
+		browser, mobile := c.AuthData.devices()
 		var fatal bool
 		if errors.Is(err, crypto.ErrHMACMismatch) {
 			if c.skipCount > 0 {
 				c.skipCount--
-			} else if rawMsg.GetBrowser().GetSourceID() == c.AuthData.Browser.GetSourceID() &&
-				rawMsg.GetMobile().GetSourceID() == c.AuthData.Mobile.GetSourceID() &&
+			} else if rawMsg.GetBrowser().GetSourceID() == browser.GetSourceID() &&
+				rawMsg.GetMobile().GetSourceID() == mobile.GetSourceID() &&
 				c.hmacFailures.Add(1) == hmacFailureLimit {
 				fatal = true
 			}
@@ -266,8 +267,8 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 			Stringer("bugle_route", rawMsg.BugleRoute).
 			Stringer("message_type", rawMsg.MessageType).
 			Bool("google_account", c.AuthData.IsGoogleAccount()).
-			Bool("mobile_matches", rawMsg.GetMobile().GetSourceID() == c.AuthData.Mobile.GetSourceID()).
-			Bool("browser_matches", rawMsg.GetBrowser().GetSourceID() == c.AuthData.Browser.GetSourceID()).
+			Bool("mobile_matches", rawMsg.GetMobile().GetSourceID() == mobile.GetSourceID()).
+			Bool("browser_matches", rawMsg.GetBrowser().GetSourceID() == browser.GetSourceID()).
 			Str("timestamp", rawMsg.GetTimestamp()).
 			Uint64("start_execute", rawMsg.GetStartExecute()).
 			Int("skip_count", c.skipCount).
