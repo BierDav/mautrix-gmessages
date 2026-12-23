@@ -1,105 +1,187 @@
-// mautrix-gmessages - A Matrix-Google Messages puppeting bridge.
-// Copyright (C) 2026 Tulir Asokan
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU Affero General Public License for more details.
-//
-// You should have received a copy of the GNU Affero General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
 package connector
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"maunium.net/go/mautrix/bridgev2/networkid"
+	"github.com/stretchr/testify/require"
+	up "go.mau.fi/util/configupgrade"
+	"gopkg.in/yaml.v3"
 
-	"go.mau.fi/mautrix-gmessages/pkg/connector/gmdb"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
-func TestDMDedupKey(t *testing.T) {
-	assert.Equal(t, "+4366012345", dmDedupKey("+4366012345", "2", false))
-	assert.Equal(t, "+4366012345|sim:2", dmDedupKey("+4366012345", "2", true))
-	assert.Equal(t, "+4366012345", dmDedupKey("+4366012345", "", true))
-	assert.Equal(t, "", dmDedupKey("", "2", true))
+var (
+	inbox   = gmproto.ListConversationsRequest_INBOX
+	archive = gmproto.ListConversationsRequest_ARCHIVE
+)
+
+func upgradeAndParseConfig(t *testing.T, input string) *Config {
+	t.Helper()
+	output, err := up.DoBytes([]byte(input), up.MergeUpgraders(ExampleConfig, up.SimpleUpgrader(upgradeConfig)))
+	require.NoError(t, err)
+	var cfg Config
+	require.NoError(t, yaml.Unmarshal(output, &cfg))
+	return &cfg
 }
 
-// With split_dms_by_sim, older conversation A moving onto newer conversation B's SIM must not take
-// over B's row, or B's next sync would re-ID B's portal and tombstone A's room.
-func TestDecideSplitDMDedup(t *testing.T) {
-	const number = "+4366012345"
-	rowA := &gmdb.DirectConversation{PhoneNumber: dmDedupKey(number, "2", true), PortalID: "a"}
-	rowB := &gmdb.DirectConversation{PhoneNumber: dmDedupKey(number, "71", true), PortalID: "b"}
-	sims := map[networkid.PortalID]string{"a": "71", "b": "71"}
-	currentSIM := func(id networkid.PortalID) (string, bool) {
-		sim, ok := sims[id]
-		return sim, ok
+func TestConfigSyncCountDefaults(t *testing.T) {
+	cfg := upgradeAndParseConfig(t, "displayname_template: '{{.FullName}}'\n")
+	assert.Equal(t, 25, cfg.InitialChatSyncCount)
+	assert.Equal(t, 0, cfg.InitialArchiveSyncCount)
+	assert.Equal(t, []folderSyncLimit{{inbox, 25}}, cfg.recentSyncFolders())
+	assert.Empty(t, cfg.initialSyncFolders())
+}
+
+func TestConfigSyncCountsUpgradeKeepsValues(t *testing.T) {
+	cfg := upgradeAndParseConfig(t, "initial_chat_sync_count: 100\ninitial_archive_sync_count: -1\n")
+	assert.Equal(t, 100, cfg.InitialChatSyncCount)
+	assert.Equal(t, -1, cfg.InitialArchiveSyncCount)
+}
+
+func TestSyncFolders(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inbox   int
+		archive int
+		recent  []folderSyncLimit
+		initial []folderSyncLimit
+	}{
+		{"no inbox", 0, 0, nil, nil},
+		{"small inbox count", 10, 0, []folderSyncLimit{{inbox, 10}}, nil},
+		{"large inbox count", 100, 0, []folderSyncLimit{{inbox, 25}}, []folderSyncLimit{{inbox, 100}}},
+		{"all inbox", -1, 0, []folderSyncLimit{{inbox, 25}}, []folderSyncLimit{{inbox, -1}}},
+		{"small counts", 10, 5, []folderSyncLimit{{inbox, 10}, {archive, 5}}, nil},
+		{"large archive count", 25, 50, []folderSyncLimit{{inbox, 25}, {archive, 25}}, []folderSyncLimit{{archive, 50}}},
+		{"everything", -1, -1, []folderSyncLimit{{inbox, 25}, {archive, 25}}, []folderSyncLimit{{inbox, -1}, {archive, -1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{InitialChatSyncCount: tc.inbox, InitialArchiveSyncCount: tc.archive}
+			assert.Equal(t, tc.recent, cfg.recentSyncFolders())
+			assert.Equal(t, tc.initial, cfg.initialSyncFolders())
+		})
 	}
-
-	// A syncs on B's SIM: both keep their rows
-	assert.Equal(t, splitDMDedupKeepRows, decideSplitDMDedup(dmDedupKey(number, "71", true), rowB, rowA, currentSIM))
-	// B syncs: its own row, nothing to do
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "71", true), rowB, rowB, currentSIM))
-	// A moves to a SIM no other conversation has: its row is re-keyed as before
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "40", true), nil, rowA, currentSIM))
-
-	// A new conversation C on A's old SIM must not take over A's room, as A has moved on
-	assert.Equal(t, splitDMDedupNoRow, decideSplitDMDedup(dmDedupKey(number, "2", true), rowA, nil, currentSIM))
-	// If the key's owner is still on that SIM, C is a new ID for the same thread (upstream re-ID)
-	sims["a"] = "2"
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "2", true), rowA, nil, currentSIM))
-	delete(sims, "a")
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "2", true), rowA, nil, currentSIM), "unknown SIM")
-
-	// A real number change is handled like upstream
-	other := &gmdb.DirectConversation{PhoneNumber: dmDedupKey("+4366099999", "2", true), PortalID: "a"}
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "71", true), rowB, other, currentSIM))
 }
 
-func TestSplitDMSharedKey(t *testing.T) {
-	const number = "+4366012345"
-	key := splitDMSharedKey(dmDedupKey(number, "71", true), "x")
-	assert.Equal(t, "+4366012345|sim:71|conv:x", key)
-	gotNumber, gotSIM := splitDMDedupKey(key)
-	assert.Equal(t, number, gotNumber)
-	assert.Equal(t, "71", gotSIM)
+type fakeConversationList struct {
+	folders  map[gmproto.ListConversationsRequest_Folder]int
+	requests []*gmproto.ListConversationsRequest
+	failAt   int
 }
 
-// After a restart the conversation info cache is empty until the list sync reaches a
-// conversation. X moved from SIM 2 to 71 and still has a row under its SIM 2 key; a newer
-// conversation Z on SIM 2 syncs before X. X's saved SIM says it moved, so Z must not take over
-// X's room.
-func TestDecideSplitDMDedupAfterRestart(t *testing.T) {
-	const number = "+4366012345"
-	rowX := &gmdb.DirectConversation{PhoneNumber: dmDedupKey(number, "2", true), PortalID: "x"}
-	emptyCache := func(networkid.PortalID) (string, bool) { return "", false }
-	persisted := map[networkid.PortalID]string{"x": "71"}
-	fromPortal := func(id networkid.PortalID) (string, bool) {
-		sim, ok := persisted[id]
-		return sim, ok
+func (f *fakeConversationList) list(_ context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+	f.requests = append(f.requests, req)
+	if f.failAt > 0 && len(f.requests) == f.failAt {
+		return nil, errors.New("phone not responding")
 	}
-	currentSIM := firstKnownSIM(emptyCache, fromPortal)
-	assert.Equal(t, splitDMDedupNoRow, decideSplitDMDedup(dmDedupKey(number, "2", true), rowX, nil, currentSIM))
+	start := 0
+	if req.GetCursor() != nil {
+		_, _ = fmt.Sscanf(req.GetCursor().GetLastItemID(), "%d", &start)
+	}
+	total := f.folders[req.GetFolder()]
+	end := min(start+int(req.GetCount()), total)
+	resp := &gmproto.ListConversationsResponse{}
+	for i := start; i < end; i++ {
+		resp.Conversations = append(resp.Conversations, &gmproto.Conversation{
+			ConversationID: fmt.Sprintf("%s-%d", req.GetFolder(), i),
+		})
+	}
+	if end < total {
+		resp.Cursor = &gmproto.Cursor{LastItemID: fmt.Sprintf("%d", end)}
+	}
+	return resp, nil
+}
 
-	// The cache wins over the saved SIM once it knows the conversation
-	cache := func(id networkid.PortalID) (string, bool) { return "2", id == "x" }
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "2", true), rowX, nil, firstKnownSIM(cache, fromPortal)))
+func collectPages(ctx context.Context, list listConversationsFunc, folder gmproto.ListConversationsRequest_Folder, limit int) ([]*gmproto.Conversation, error) {
+	var convs []*gmproto.Conversation
+	for page, err := range listConversationPages(ctx, list, folder, limit, 0) {
+		if err != nil {
+			return convs, err
+		}
+		convs = append(convs, page...)
+	}
+	return convs, nil
+}
 
-	// X kept its room on SIM 71, where Y has the key: its row is re-keyed to a key of its own,
-	// which says SIM 71, so Z on SIM 2 doesn't find X's row at all
-	rowY := &gmdb.DirectConversation{PhoneNumber: dmDedupKey(number, "71", true), PortalID: "y"}
-	assert.Equal(t, splitDMDedupKeepRows, decideSplitDMDedup(dmDedupKey(number, "71", true), rowY, rowX, currentSIM))
-	rowX.PhoneNumber = splitDMSharedKey(dmDedupKey(number, "71", true), "x")
-	assert.Equal(t, splitDMDedupKeepRows, decideSplitDMDedup(dmDedupKey(number, "71", true), rowY, rowX, currentSIM), "stays keyed")
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "2", true), nil, nil, currentSIM))
-	// Once Y has moved on, X takes the plain key again
-	assert.Equal(t, splitDMDedupDefault, decideSplitDMDedup(dmDedupKey(number, "71", true), nil, rowX, currentSIM))
+func requestCounts(reqs []*gmproto.ListConversationsRequest) []int64 {
+	counts := make([]int64, len(reqs))
+	for i, req := range reqs {
+		counts[i] = req.GetCount()
+	}
+	return counts
+}
+
+func TestListConversationPagesLimit(t *testing.T) {
+	fake := &fakeConversationList{folders: map[gmproto.ListConversationsRequest_Folder]int{archive: 200}}
+	convs, err := collectPages(context.Background(), fake.list, archive, 60)
+	require.NoError(t, err)
+	require.Len(t, convs, 60)
+	assert.Equal(t, "ARCHIVE-0", convs[0].GetConversationID())
+	assert.Equal(t, "ARCHIVE-59", convs[59].GetConversationID())
+	assert.Equal(t, []int64{25, 25, 10}, requestCounts(fake.requests))
+	for _, req := range fake.requests {
+		assert.Equal(t, archive, req.GetFolder())
+	}
+}
+
+func TestListConversationPagesUnlimited(t *testing.T) {
+	fake := &fakeConversationList{folders: map[gmproto.ListConversationsRequest_Folder]int{inbox: 92}}
+	convs, err := collectPages(context.Background(), fake.list, inbox, -1)
+	require.NoError(t, err)
+	assert.Len(t, convs, 92)
+	assert.Equal(t, []int64{25, 25, 25, 25}, requestCounts(fake.requests))
+}
+
+func TestListConversationPagesFolderSmallerThanLimit(t *testing.T) {
+	fake := &fakeConversationList{folders: map[gmproto.ListConversationsRequest_Folder]int{archive: 4}}
+	convs, err := collectPages(context.Background(), fake.list, archive, 100)
+	require.NoError(t, err)
+	assert.Len(t, convs, 4)
+	assert.Len(t, fake.requests, 1)
+}
+
+func TestListConversationPagesStopsOnRepeatedCursor(t *testing.T) {
+	var calls int
+	list := func(_ context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+		calls++
+		return &gmproto.ListConversationsResponse{
+			Conversations: []*gmproto.Conversation{{ConversationID: fmt.Sprint(calls)}},
+			Cursor:        &gmproto.Cursor{LastItemID: "same"},
+		}, nil
+	}
+	convs, err := collectPages(context.Background(), list, inbox, -1)
+	require.NoError(t, err)
+	assert.Len(t, convs, 2)
+	assert.Equal(t, 2, calls)
+}
+
+func TestListConversationPagesError(t *testing.T) {
+	fake := &fakeConversationList{folders: map[gmproto.ListConversationsRequest_Folder]int{inbox: 100}, failAt: 2}
+	_, err := collectPages(context.Background(), fake.list, inbox, -1)
+	assert.ErrorContains(t, err, "failed to list INBOX conversations")
+}
+
+func TestListRecentConversations(t *testing.T) {
+	fake := &fakeConversationList{folders: map[gmproto.ListConversationsRequest_Folder]int{inbox: 92, archive: 4}}
+	convs, err := listRecentConversations(context.Background(), fake.list, (&Config{InitialChatSyncCount: 25}).recentSyncFolders())
+	require.NoError(t, err)
+	assert.Len(t, convs, 25)
+	require.Len(t, fake.requests, 1)
+	assert.Equal(t, inbox, fake.requests[0].GetFolder())
+
+	fake.requests = nil
+	convs, err = listRecentConversations(context.Background(), fake.list, (&Config{InitialChatSyncCount: 10, InitialArchiveSyncCount: 2}).recentSyncFolders())
+	require.NoError(t, err)
+	assert.Len(t, convs, 12)
+	assert.Equal(t, []int64{10, 2}, requestCounts(fake.requests))
+	assert.Equal(t, archive, fake.requests[1].GetFolder())
+
+	fake.requests = nil
+	convs, err = listRecentConversations(context.Background(), fake.list, (&Config{}).recentSyncFolders())
+	require.NoError(t, err)
+	assert.Empty(t, convs)
+	assert.Empty(t, fake.requests)
 }

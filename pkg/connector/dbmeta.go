@@ -17,6 +17,7 @@
 package connector
 
 import (
+	"context"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/json"
@@ -62,6 +63,8 @@ type PortalMetadata struct {
 	OutgoingID     string `json:"outgoing_id"`
 	LegacyStableID string `json:"stable_id,omitempty"`
 
+	MarkedUnreadTS int64 `json:"marked_unread_ts,omitempty"`
+
 	// SIMOverride is the self participant ID of the SIM chosen with the sim command, and
 	// SIMOverrideNumber that SIM's number, to find it again if it comes back with another ID.
 	SIMOverride       string `json:"sim_override,omitempty"`
@@ -93,8 +96,12 @@ type MessageMetadata struct {
 	TextHash     string `json:"text_hash,omitempty"`
 	MediaPartID  string `json:"media_part_id,omitempty"`
 	MediaID      string `json:"media_id,omitempty"`
+	MediaKey     []byte `json:"media_key,omitempty"`
+	MediaMIME    string `json:"media_mime,omitempty"`
 	MediaPending bool   `json:"media_pending,omitempty"`
 	MediaFailed  bool   `json:"media_failed,omitempty"`
+	// All media IDs the part has had, as direct media URIs embed a hash of the original one.
+	MediaIDs []string `json:"media_ids,omitempty"`
 
 	IsOutgoing      bool `json:"is_outgoing,omitempty"`
 	MSSSent         bool `json:"mss_sent,omitempty"`
@@ -128,8 +135,12 @@ type UserLoginMetadata struct {
 	SIMMetadata        map[string]*gmproto.SIMCard `json:"sim_metadata"`
 	Settings           UserSettings                `json:"settings"`
 	PhoneCheckedAt     jsontime.Unix               `json:"phone_checked_at,omitzero"`
+	PhoneDeviceID      string                      `json:"phone_device_id,omitempty"`
 	IDPrefix           string                      `json:"id_prefix"`
 	PushKeys           *PushKeys                   `json:"push_keys"`
+	LoggedInAt         jsontime.Unix               `json:"logged_in_at,omitzero"`
+
+	ChatListSynced bool `json:"chat_list_synced,omitempty"`
 }
 
 type PushKeys struct {
@@ -189,7 +200,36 @@ func (ulm *UserLoginMetadata) CopyFrom(other any) {
 	if !ok || otherULM == nil {
 		panic(fmt.Errorf("invalid type %T provided to UserLoginMetadata.CopyFrom", other))
 	}
+	if otherULM == ulm {
+		return
+	}
+	ulm.lock.Lock()
+	defer ulm.lock.Unlock()
 	ulm.Session = otherULM.Session
+	if otherULM.PhoneDeviceID != "" {
+		ulm.PhoneDeviceID = otherULM.PhoneDeviceID
+	}
+	ulm.ChatListSynced = otherULM.ChatListSynced
+}
+
+func (ulm *UserLoginMetadata) GetPhoneDeviceID() string {
+	ulm.lock.RLock()
+	defer ulm.lock.RUnlock()
+	return ulm.PhoneDeviceID
+}
+
+func (ulm *UserLoginMetadata) SetPhoneDeviceID(id string) bool {
+	id = strings.ToLower(id)
+	if id == "" {
+		return false
+	}
+	ulm.lock.Lock()
+	defer ulm.lock.Unlock()
+	if ulm.PhoneDeviceID == id {
+		return false
+	}
+	ulm.PhoneDeviceID = id
+	return true
 }
 
 func (ulm *UserLoginMetadata) MarshalJSON() ([]byte, error) {
@@ -210,8 +250,11 @@ func (ulm *UserLoginMetadata) clearUnlocked() {
 	ulm.SelfParticipantIDs = nil
 	ulm.SIMMetadata = nil
 	ulm.Settings = UserSettings{}
+	ulm.PhoneDeviceID = ""
 	ulm.IDPrefix = ""
 	ulm.PushKeys = nil
+	ulm.ChatListSynced = false
+	ulm.LoggedInAt = jsontime.Unix{}
 }
 
 func (ulm *UserLoginMetadata) AddSelfParticipantID(id string) bool {
@@ -231,6 +274,22 @@ func (ulm *UserLoginMetadata) IsSelfParticipantID(id string) bool {
 	ulm.lock.RLock()
 	defer ulm.lock.RUnlock()
 	return slices.Contains(ulm.SelfParticipantIDs, id)
+}
+
+func (ulm *UserLoginMetadata) IsChatListSynced() bool {
+	ulm.lock.RLock()
+	defer ulm.lock.RUnlock()
+	return ulm.ChatListSynced
+}
+
+func (ulm *UserLoginMetadata) MarkChatListSynced(ctx context.Context) bool {
+	ulm.lock.Lock()
+	defer ulm.lock.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	ulm.ChatListSynced = true
+	return true
 }
 
 func (ulm *UserLoginMetadata) SIMCount() int {

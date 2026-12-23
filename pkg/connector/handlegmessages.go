@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -143,27 +144,26 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 			gc.invalidateSession(ctx, state, true, false)
 		}()
 		//go gc.sendMarkdownBridgeAlert(ctx, true, "Unpaired from Google Messages. Log in again to continue using the bridge.")
-	case *events.AuthTokenRefreshed:
-		go gc.saveSessionNow(ctx, "auth token refreshed")
-	case *events.CookiesUpdated:
-		gc.scheduleSessionSave("cookies updated")
+	case *events.AuthTokenRefreshed, *events.CookiesUpdated:
+		go gc.saveCookies(ctx)
 	case *gmproto.Conversation:
 		gc.chatInfoCache.Set(evt.ConversationID, evt)
 		if gc.noDataReceivedRecently {
 			gc.resetPushStream()
-			go gc.resyncAfterDataResume(ctx, gc.lastDataReceived)
+			gc.resyncAfterDataResume(ctx, gc.lastDataReceived)
 		}
 		gc.noDataReceivedRecently = false
 		gc.lastDataReceived = time.Now()
 		gc.syncConversation(ctx, evt, "event")
 	//case *gmproto.Message:
 	case *libgm.WrappedMessage:
-		if gc.noDataReceivedRecently {
+		if gc.pushThrottled.Load() && time.Since(gc.pushThrottleStarted) > pushThrottleDrainGrace {
+			gc.endPushThrottle(ctx, gc.lastDataReceived)
+		} else if gc.noDataReceivedRecently {
 			gc.resetPushStream()
-			go gc.resyncAfterDataResume(ctx, gc.lastDataReceived)
+			gc.resyncAfterDataResume(ctx, gc.lastDataReceived)
 		}
 		gc.noDataReceivedRecently = false
-		gc.pushThrottled.Store(false)
 		gc.lastDataReceived = time.Now()
 		if evt.GetTimestamp() > gc.lastDataReceived.UnixMicro() {
 			gc.lastDataReceived = time.UnixMicro(evt.GetTimestamp())
@@ -178,9 +178,7 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 			Str("tmp_id", evt.GetTmpID()).
 			Bool("is_old", evt.IsOld).
 			Msg("Received message")
-		switch evt.GetMessageStatus().GetStatus() {
-		case gmproto.MessageStatusType_OUTGOING_COMPLETE, gmproto.MessageStatusType_OUTGOING_DELIVERED, gmproto.MessageStatusType_OUTGOING_DISPLAYED,
-			gmproto.MessageStatusType_INCOMING_COMPLETE, gmproto.MessageStatusType_INCOMING_DELIVERED, gmproto.MessageStatusType_INCOMING_DISPLAYED:
+		if isCompletedMessageStatus(evt.GetMessageStatus().GetStatus()) {
 			err := gc.bumpDMLastMessageTime(ctx, evt.GetConversationID(), jsontime.UMicroInt(evt.GetTimestamp()))
 			if err != nil {
 				log.Err(err).Msg("Failed to bump DM last message time")
@@ -199,16 +197,17 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 			// which may need to fetch conversations from the phone (to get the stable ID).
 			gc.trackQueuedMessage(evt.GetConversationID(), evt.GetMessageID(), evt.GetTimestamp())
 			gc.recordSeenMessage(ctx, evt.Message)
-			select {
-			case gc.messageQueue <- evt:
-			default:
+			if !gc.runInMessageOrder(func() {
+				gc.deduplicateDMBeforePortalCreation(ctx, evt)
+				gc.Main.br.QueueRemoteEvent(gc.UserLogin, &MessageEvent{
+					WrappedMessage: evt,
+					g:              gc,
+				})
+			}) {
 				log.Warn().
 					Str("conversation_id", evt.GetConversationID()).
 					Str("message_id", evt.GetMessageID()).
 					Msg("Message queue is full, messages may be out of order")
-				go func() {
-					gc.messageQueue <- evt
-				}()
 			}
 		}
 	case *gmproto.TypingData:
@@ -281,12 +280,63 @@ func (gc *GMClient) handleMessageQueue(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case msg := <-gc.messageQueue:
-			gc.Main.br.QueueRemoteEvent(gc.UserLogin, &MessageEvent{
-				WrappedMessage: msg,
-				g:              gc,
-			})
+		case fn := <-gc.messageQueue:
+			fn()
 		}
+	}
+}
+
+func (gc *GMClient) runInMessageOrder(fn func()) (inOrder bool) {
+	select {
+	case gc.messageQueue <- fn:
+		return true
+	default:
+		go func() {
+			gc.messageQueue <- fn
+		}()
+		return false
+	}
+}
+
+func (gc *GMClient) deduplicateDMBeforePortalCreation(ctx context.Context, msg *libgm.WrappedMessage) {
+	switch msg.GetMessageStatus().GetStatus() {
+	case gmproto.MessageStatusType_INCOMING_COMPLETE, gmproto.MessageStatusType_OUTGOING_COMPLETE,
+		gmproto.MessageStatusType_OUTGOING_DELIVERED, gmproto.MessageStatusType_OUTGOING_DISPLAYED:
+	default:
+		return
+	}
+	portalKey := gc.MakePortalKey(msg.GetConversationID())
+	gc.dmsLock.Lock()
+	_, isKnownDM := gc.dmsByConv[portalKey.ID]
+	gc.dmsLock.Unlock()
+	if isKnownDM {
+		return
+	}
+	log := gc.UserLogin.Log.With().
+		Str("action", "deduplicate dm before portal creation").
+		Str("conversation_id", msg.GetConversationID()).
+		Str("message_id", msg.GetMessageID()).
+		Logger()
+	ctx = log.WithContext(ctx)
+	portal, err := gc.Main.br.GetExistingPortalByKey(ctx, portalKey)
+	if err != nil {
+		log.Err(err).Msg("Failed to check if portal exists")
+		return
+	} else if portal != nil && portal.MXID != "" {
+		return
+	}
+	conv := gc.getChatInfoWithFetch(ctx, msg.GetConversationID())
+	if conv == nil {
+		return
+	}
+	switch conv.GetStatus() {
+	case gmproto.ConversationStatus_ACTIVE, gmproto.ConversationStatus_ARCHIVED, gmproto.ConversationStatus_KEEP_ARCHIVED:
+	default:
+		return
+	}
+	err = gc.deduplicateDM(ctx, conv, jsontime.UMicroInt(max(conv.GetLastMessageTimestamp(), msg.GetTimestamp())))
+	if err != nil && !errors.Is(err, errDontSyncConversation) {
+		log.Err(err).Msg("Failed to deduplicate DM")
 	}
 }
 func (gc *GMClient) handleAccountChange(ctx context.Context, v *events.AccountChange) {
@@ -315,7 +365,8 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 	becameInactive := false
 	// Don't reset last data received until a BROWSER_ACTIVE event if there hasn't been data recently,
 	// otherwise the resync won't have the right timestamp.
-	if !gc.noDataReceivedRecently {
+	prevLastDataReceived := gc.lastDataReceived
+	if !gc.noDataReceivedRecently && v.GetAlertType() != gmproto.AlertType_PUSH_THROTTLE_STARTED && v.GetAlertType() != gmproto.AlertType_PUSH_THROTTLE_ENDED {
 		gc.lastDataReceived = time.Now()
 	}
 	switch v.GetAlertType() {
@@ -323,6 +374,11 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 		gc.resetPushStream()
 		gc.browserInactiveType = GMBrowserInactive
 		becameInactive = true
+		if lastSetActive := gc.lastAggressiveSetActive.Load(); lastSetActive != 0 && time.Since(time.Unix(0, lastSetActive)) < aggressiveSetActiveTakeoverWindow {
+			gc.aggressiveSetActiveStreak.Add(1)
+		} else {
+			gc.aggressiveSetActiveStreak.Store(0)
+		}
 	case gmproto.AlertType_BROWSER_ACTIVE:
 		gc.resetPushStream()
 		wasInactive := gc.browserInactiveType != "" || !gc.ready
@@ -339,7 +395,10 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 				Time("last_data_received", gc.lastDataReceived).
 				Msg("Session ID changed for browser active event, resyncing")
 			gc.sessionID = newSessionID
-			go gc.syncMissedEvents(ctx, gc.lastDataReceived, !sessionIDChanged && !wasInactive)
+			lastDataReceived, minimalSync := gc.lastDataReceived, !sessionIDChanged && !wasInactive
+			gc.runInMessageOrder(func() {
+				gc.syncMissedEvents(ctx, lastDataReceived, minimalSync)
+			})
 			//go gc.sendMarkdownBridgeAlert(ctx, false, "Connected to Google Messages")
 		} else {
 			log.Debug().
@@ -350,7 +409,10 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 				Msg("Session ID didn't change for browser active event, not resyncing")
 			if !gc.syncingConversations.Load() && time.Since(time.UnixMilli(gc.lastConversationList.Load())) > browserActiveReadSyncInterval {
 				log.Debug().Msg("Syncing read state from conversation list")
-				go gc.SyncConversations(ctx, gc.lastDataReceived, true)
+				lastDataReceived := gc.lastDataReceived
+				gc.runInMessageOrder(func() {
+					gc.SyncConversations(ctx, lastDataReceived, true)
+				})
 			}
 		}
 		gc.noDataReceivedRecently = false
@@ -361,15 +423,20 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 	case gmproto.AlertType_MOBILE_DATABASE_SYNC_COMPLETE:
 		gc.syncingMobileDatabase.Store(false)
 		log.Debug().Msg("Making minimal sync due to mobile database sync complete event")
-		go gc.SyncConversations(ctx, gc.lastDataReceived, true)
+		lastDataReceived := gc.lastDataReceived
+		gc.runInMessageOrder(func() {
+			gc.SyncConversations(ctx, lastDataReceived, true)
+		})
 	case gmproto.AlertType_BROWSER_INACTIVE_FROM_TIMEOUT:
 		gc.resetPushStream()
 		gc.browserInactiveType = GMBrowserInactiveTimeout
 		becameInactive = true
+		gc.aggressiveSetActiveStreak.Store(0)
 	case gmproto.AlertType_BROWSER_INACTIVE_FROM_INACTIVITY:
 		gc.resetPushStream()
 		gc.browserInactiveType = GMBrowserInactiveInactivity
 		becameInactive = true
+		gc.aggressiveSetActiveStreak.Store(0)
 	case gmproto.AlertType_MOBILE_DATA_CONNECTION:
 		gc.mobileData = true
 	case gmproto.AlertType_MOBILE_WIFI_CONNECTION:
@@ -389,20 +456,23 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 	case gmproto.AlertType_PUSH_THROTTLE_STARTED:
 		gc.resetPushStream()
 		gc.pushThrottled.Store(true)
+		gc.pushThrottleStarted = time.Now()
+		if gc.pushThrottleAnchor.IsZero() {
+			gc.pushThrottleAnchor = prevLastDataReceived
+		}
 		return
 	case gmproto.AlertType_PUSH_THROTTLE_ENDED:
-		gc.resetPushStream()
-		gc.pushThrottled.Store(false)
-		go gc.resyncChatsWithPendingSends(context.WithoutCancel(ctx))
+		if !gc.pushThrottled.Load() && !gc.lastPushThrottleEnd.IsZero() && time.Since(gc.lastPushThrottleEnd) < pushThrottleDrainGrace {
+			return
+		}
+		gc.endPushThrottle(ctx, prevLastDataReceived)
 		return
 	default:
 		return
 	}
 	if becameInactive {
-		if gc.Main.Config.AutoReactivate {
-			gc.scheduleReactivate()
-		} else if gc.Main.Config.AggressiveReconnect {
-			go gc.aggressiveSetActive()
+		if gc.Main.Config.AggressiveReconnect {
+			go gc.aggressiveSetActive(int(gc.aggressiveSetActiveStreak.Load()))
 		} /* else {
 			go gc.sendMarkdownBridgeAlert(ctx, true, "Google Messages was opened in another browser. Use `set-active` to reconnect the bridge.")
 		}*/
@@ -410,14 +480,33 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 	gc.sendConnectedIfChanged()
 }
 
-func (gc *GMClient) aggressiveSetActive() {
-	sleepTimes := []int{5, 10, 30}
-	for i := 0; i < 3; i++ {
-		sleep := time.Duration(sleepTimes[i]) * time.Second
+const (
+	aggressiveSetActiveTakeoverWindow = 2 * time.Minute
+	maxAggressiveSetActiveBackoff     = 30 * time.Minute
+)
+
+func (gc *GMClient) aggressiveSetActive(takeoverStreak int) {
+	gen := gc.aggressiveSetActiveGen.Add(1)
+	// Failed attempts go on for half an hour: nothing else would reactivate the bridge for hours.
+	sleepTimes := []time.Duration{
+		5 * time.Second, 10 * time.Second, 30 * time.Second,
+		1 * time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute,
+	}
+	if takeoverStreak > 0 {
+		sleepTimes[0] = min(sleepTimes[0]<<min(takeoverStreak, 10), maxAggressiveSetActiveBackoff)
+		gc.UserLogin.Log.Warn().
+			Int("takeover_streak", takeoverStreak).
+			Stringer("backoff", sleepTimes[0]).
+			Msg("Another browser keeps taking over the session, backing off before reactivating")
+	}
+	for _, sleep := range sleepTimes {
 		gc.UserLogin.Log.Info().
 			Int("sleep_seconds", int(sleep.Seconds())).
 			Msg("Aggressively reactivating bridge session after sleep")
 		time.Sleep(sleep)
+		if gc.aggressiveSetActiveGen.Load() != gen {
+			return
+		}
 		if gc.browserInactiveType == "" {
 			gc.UserLogin.Log.Info().Msg("Bridge session became active on its own, not reactivating")
 			return
@@ -427,7 +516,8 @@ func (gc *GMClient) aggressiveSetActive() {
 		if err != nil {
 			gc.UserLogin.Log.Warn().Err(err).Msg("Failed to set self as active session")
 		} else {
-			break
+			gc.lastAggressiveSetActive.Store(time.Now().UnixNano())
+			return
 		}
 	}
 }
@@ -455,30 +545,37 @@ func mergeSettings(old UserSettings, settings *gmproto.Settings) UserSettings {
 func (gc *GMClient) handleSettings(ctx context.Context, settings *gmproto.Settings) {
 	// The same SIMs count as usable as when choosing the SIM to send from
 	gc.phoneHasNoSIM.Store(noUsableSIM(buildSIMList(settings.SIMCards, gc.agentSIMs())))
-	if settings.SIMCards == nil {
-		return
-	}
 	log := zerolog.Ctx(ctx)
-	changed := gc.Meta.SetSIMs(settings.SIMCards)
-	// Also refresh on the first settings after starting, as rooms may not show their SIM yet
-	if firstSettings := gc.simRefreshedOnce.CompareAndSwap(false, true); changed || firstSettings {
-		gc.onSIMsChanged(ctx)
+	changed := false
+	if gc.Meta.Session != nil && gc.Meta.Session.IsGoogleAccount() {
+		changed = gc.Meta.SetPhoneDeviceID(settings.GetRCSSettings().GetUnknownUUID1())
 	}
-	newSettings := mergeSettings(gc.Meta.Settings, settings)
-	if !gc.Meta.Settings.Equal(newSettings) {
-		gc.Meta.Settings = newSettings
-		changed = true
+	if settings.SIMCards != nil {
+		simsChanged := gc.Meta.SetSIMs(settings.SIMCards)
+		// Also refresh on the first settings after starting, as rooms may not show their SIM yet
+		if firstSettings := gc.simRefreshedOnce.CompareAndSwap(false, true); simsChanged || firstSettings {
+			gc.onSIMsChanged(ctx)
+		}
+		changed = changed || simsChanged
+		newSettings := mergeSettings(gc.Meta.Settings, settings)
+		if !gc.Meta.Settings.Equal(newSettings) {
+			gc.Meta.Settings = newSettings
+			changed = true
+		}
 	}
 	if changed {
 		log.Debug().
 			Any("sims", gc.Meta.GetSIMs()).
 			Any("rcs_settings", gc.Meta.Settings).
+			Str("phone_device_id", gc.Meta.GetPhoneDeviceID()).
 			Msg("Settings changed, saving")
 		err := gc.UserLogin.Save(ctx)
 		if err != nil {
 			log.Err(err).Msg("Failed to save SIM details")
 		}
-		gc.sendConnectedIfChanged()
+		if settings.SIMCards != nil {
+			gc.sendConnectedIfChanged()
+		}
 	}
 }
 
@@ -509,7 +606,7 @@ func (gc *GMClient) invalidateSessionIfCredentialError(ctx context.Context, err 
 		go gc.invalidateSession(ctx, state, true, false)
 	case errors.As(err, &httpErr) && httpErr.Action == "polling" && httpErr.Resp.StatusCode == http.StatusUnauthorized:
 		state.Error = GMLoggedOut401
-		if isWorkspaceEmail(gc.Meta.Session.Mobile.GetSourceID()) {
+		if sess := gc.Meta.Session; sess != nil && isWorkspaceEmail(sess.Mobile.GetSourceID()) {
 			state.Error = GMLoggedOutWorkspaceSession
 		}
 		go gc.invalidateSession(ctx, state, false, true)
@@ -524,19 +621,41 @@ func isWorkspaceEmail(email string) bool {
 	return ok && domain != "gmail.com" && domain != "googlemail.com"
 }
 
+func (gc *GMClient) saveCookies(ctx context.Context) {
+	gc.cookieLock.Lock()
+	defer gc.cookieLock.Unlock()
+	if sess, cli := gc.Meta.Session, gc.Client; sess == nil || !sess.HasCookies() || cli == nil || cli.AuthData != sess {
+		zerolog.Ctx(ctx).Debug().Msg("Not saving updated cookies of a client that is no longer active")
+		return
+	}
+	if err := gc.UserLogin.Save(ctx); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to save updated cookies")
+	} else {
+		zerolog.Ctx(ctx).Debug().Msg("Saved updated cookies")
+	}
+}
+
 func (gc *GMClient) invalidateSession(ctx context.Context, state status.BridgeState, deletePairing, deleteCookies bool) {
+	gc.cookieLock.Lock()
+	sess := gc.Meta.Session
+	if sess == nil {
+		gc.cookieLock.Unlock()
+		zerolog.Ctx(ctx).Debug().Msg("Session already cleared, not invalidating")
+		return
+	}
 	// Disconnect first, so that a request still in flight can't bring back the credentials dropped below.
 	gc.Disconnect()
 	if deletePairing && deleteCookies {
 		gc.Meta.Session = nil
 	} else if deletePairing {
-		gc.Meta.Session.ClearPairing()
+		sess.ClearPairing()
 	} else if deleteCookies {
-		gc.Meta.Session.SetCookies(nil)
+		sess.SetCookies(nil)
 	} else {
 		panic(fmt.Errorf("invalid invalidateSession call with both deletePairing and deleteCookies set to false"))
 	}
 	err := gc.UserLogin.Save(ctx)
+	gc.cookieLock.Unlock()
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to save user login after invalidating session")
 	}
@@ -734,6 +853,11 @@ const MaxDelayForNewMessagePart = 24 * time.Hour
 func (m *MessageUpdateEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, existing []*database.Message) (*bridgev2.ConvertedEdit, error) {
 	converted := m.g.ConvertGoogleMessage(ctx, portal, intent, m.WrappedMessage, len(existing) == 1)
 	if converted == nil || len(converted.Parts) == 0 {
+		if DBMessages(existing).HasPendingMedia() && hasUnsupportedRBMMedia(m.Message) {
+			return &bridgev2.ConvertedEdit{
+				DeletedParts: existing,
+			}, nil
+		}
 		return nil, fmt.Errorf("%w: didn't get converted parts for updated event", bridgev2.ErrIgnoringRemoteEvent)
 	}
 	existingPartMap := make(map[networkid.PartID]*database.Message)
@@ -756,6 +880,9 @@ func (m *MessageUpdateEvent) ConvertEdit(ctx context.Context, portal *bridgev2.P
 			delete(existingPartMap, part.ID)
 			oldMeta := existingPart.Metadata.(*MessageMetadata)
 			newMeta := part.DBMetadata.(*MessageMetadata)
+			if m.g.Main.directMedia {
+				newMeta.inheritMediaIDs(oldMeta)
+			}
 			if (newMeta.MediaPending || newMeta.MediaFailed) && oldMeta.MediaID != "" && !oldMeta.MediaPending && !oldMeta.MediaFailed && (oldMeta.TextHash == "" || oldMeta.TextHash == newMeta.TextHash) {
 				zerolog.Ctx(ctx).Debug().
 					Str("part_id", string(part.ID)).
@@ -764,6 +891,9 @@ func (m *MessageUpdateEvent) ConvertEdit(ctx context.Context, portal *bridgev2.P
 					Msg("Not replacing already bridged media with unavailable update")
 				if !newMeta.MediaFailed {
 					newMeta.MediaID = oldMeta.MediaID
+					if m.g.Main.directMedia {
+						newMeta.MediaKey, newMeta.MediaMIME = oldMeta.MediaKey, oldMeta.MediaMIME
+					}
 				}
 				newMeta.MediaPending = false
 				newMeta.MediaFailed = false
@@ -812,6 +942,7 @@ var (
 	_ bridgev2.RemoteEventWithTimestamp       = (*MessageEvent)(nil)
 	_ bridgev2.RemoteEventWithStreamOrder     = (*MessageEvent)(nil)
 	_ bridgev2.RemoteChatResyncBackfillBundle = (*MessageEvent)(nil)
+	_ bridgev2.RemoteChatResyncWithInfo       = (*MessageEvent)(nil)
 )
 
 func (m *MessageEvent) GetType() bridgev2.RemoteEventType {
@@ -847,6 +978,59 @@ func (m *MessageEvent) ShouldCreatePortal() bool {
 	default:
 		return false
 	}
+}
+
+func (m *MessageEvent) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	info, err := m.getChatInfo(ctx, portal)
+	if err != nil {
+		// bridgev2 still tries to create the room after an error, and room creation calls
+		// GMClient.GetChatInfo, so hand it this error instead of asking the phone again.
+		m.g.chatInfoErrors.Set(m.ConversationID, chatInfoError{err: err, at: time.Now()})
+	}
+	return info, err
+}
+
+func (m *MessageEvent) getChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	if failedAt, failed := m.g.chatInfoFetchFailed.Get(m.ConversationID); !failed || time.Since(failedAt) > chatInfoFetchCooldown {
+		info, err := m.g.GetChatInfo(ctx, portal)
+		if !errors.Is(err, libgm.ErrPhoneNotResponding) {
+			return info, err
+		}
+		m.g.chatInfoFetchFailed.Set(m.ConversationID, time.Now())
+	}
+	phone := m.GetSomeKindOfGroupID().GetMaybePhoneNumber()
+	if phone != "" {
+		m.g.dmsLock.Lock()
+		existingDM := m.g.dmsByPhone[normalizeIdentifier(&gmproto.SmallInfo{Number: phone})]
+		m.g.dmsLock.Unlock()
+		if existingDM != nil && existingDM.PortalID != portal.ID {
+			return nil, fmt.Errorf("phone didn't return conversation info and %s already has a DM portal", existingDM.PortalID)
+		}
+	}
+	zerolog.Ctx(ctx).Warn().Msg("Phone didn't return conversation info, creating portal with only message info")
+	info := &bridgev2.ChatInfo{
+		Members: &bridgev2.ChatMemberList{
+			MemberMap: map[networkid.UserID]bridgev2.ChatMember{
+				"": {EventSender: bridgev2.EventSender{IsFromMe: true}},
+			},
+		},
+		CanBackfill: true,
+	}
+	sender := m.GetSender()
+	if phone != "" && !sender.IsFromMe {
+		ghost, err := m.g.Main.br.GetGhostByID(ctx, sender.Sender)
+		if err != nil {
+			return nil, err
+		}
+		info.Type = ptr.Ptr(database.RoomTypeDM)
+		info.Name = bridgev2.DefaultChatName
+		info.Members.IsFull = true
+		info.Members.MemberMap[sender.Sender] = bridgev2.ChatMember{
+			EventSender: sender,
+			UserInfo:    m.g.wrapParticipantInfo(ctx, ghost, m.GetSenderParticipant(), &participantThumbnails{}),
+		}
+	}
+	return info, nil
 }
 
 // Flag incoming messages younger than this as latest such that we skip them during the backfill
@@ -970,6 +1154,7 @@ func (gc *GMClient) getChatInfoWithFetch(ctx context.Context, conversationID str
 	}
 	gc.chatInfoFetchFailed.Delete(conversationID)
 	gc.chatInfoCache.Set(conversationID, conv)
+	go gc.syncConversation(context.WithoutCancel(ctx), conv, "fetch")
 	return conv
 }
 
@@ -1080,6 +1265,28 @@ func getTextPart(msg *gmproto.Message) (*bridgev2.ConvertedMessagePart, string) 
 			GlobalPartCount:   len(msg.MessageInfo),
 		},
 	}, textHash
+}
+
+func isUnsupportedRBMMedia(media *gmproto.MediaContent) bool {
+	if media == nil || media.GetMediaID() != "" || media.GetThumbnailMediaID() != "" {
+		return false
+	}
+	switch media.GetMimeType() {
+	case "application/vnd.gsma.botmessage.v1.0+json",
+		"application/vnd.gsma.botsuggestion.response.v1.0+json":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasUnsupportedRBMMedia(msg *gmproto.Message) bool {
+	for _, part := range msg.GetMessageInfo() {
+		if media, ok := part.GetData().(*gmproto.MessageInfo_MediaContent); ok && isUnsupportedRBMMedia(media.MediaContent) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasLinkPreview(msg *gmproto.Message) bool {
@@ -1193,7 +1400,7 @@ func (dbm DBMessages) MessageWasEdited(new *gmproto.Message) (edited bool, chang
 			break
 		}
 		data, ok := part.Data.(*gmproto.MessageInfo_MediaContent)
-		if !ok {
+		if !ok || isUnsupportedRBMMedia(data.MediaContent) {
 			continue
 		}
 		subDict := zerolog.Dict()
@@ -1215,7 +1422,7 @@ func (dbm DBMessages) MessageWasEdited(new *gmproto.Message) (edited bool, chang
 			}
 			existingPartMeta := existingPart.Metadata.(*MessageMetadata)
 			subDict.Str("old_media_id", existingPartMeta.MediaID)
-			didChange = existingPartMeta.MediaID != bestMediaID
+			didChange = existingPartMeta.MediaID != bestMediaID && !slices.Contains(existingPartMeta.MediaIDs, bestMediaID)
 			subDict.Bool("did_change", didChange)
 		}
 		changes.Dict(part.GetActionMessageID(), subDict)
@@ -1239,7 +1446,7 @@ func (dbm DBMessages) MessageWasEdited(new *gmproto.Message) (edited bool, chang
 func (m *MessageEvent) hasInProgressMedia() bool {
 	for _, part := range m.MessageInfo {
 		media, ok := part.GetData().(*gmproto.MessageInfo_MediaContent)
-		if ok && media.MediaContent.GetMediaID() == "" && media.MediaContent.GetThumbnailMediaID() == "" {
+		if ok && !isUnsupportedRBMMedia(media.MediaContent) && media.MediaContent.GetMediaID() == "" && media.MediaContent.GetThumbnailMediaID() == "" {
 			return true
 		}
 	}
@@ -1278,6 +1485,7 @@ func (m *MessageEvent) HandleExisting(ctx context.Context, portal *bridgev2.Port
 	chatIDChanged := dbm[0].Room.ID != portal.ID
 	hasPendingMedia := dbm.HasPendingMedia()
 	updatedMediaIsComplete := !m.hasInProgressMedia()
+	result.SaveParts = m.adoptRefreshedMedia(dbm)
 	messageWasEdited, changes := dbm.MessageWasEdited(m.Message)
 	doMessageResync := chatIDChanged ||
 		existingMeta.GlobalMediaStatus != downloadPendingStatusMessage(newStatus) ||
@@ -1323,6 +1531,14 @@ func (m *MessageEvent) HandleExisting(ctx context.Context, portal *bridgev2.Port
 			logEvt = logEvt.Dict("pending_media_debug_data", debugData)
 		}
 		logEvt.Msg("Nothing changed in message update, just syncing reactions")
+		if hasPendingMedia && isCompletedMessageStatus(newStatus) && time.Since(m.GetTimestamp()) < pendingMediaMaxAge {
+			for _, part := range m.MessageInfo {
+				media, ok := part.GetData().(*gmproto.MessageInfo_MediaContent)
+				if ok && media.MediaContent.GetMediaID() == "" && media.MediaContent.GetThumbnailMediaID() == "" {
+					m.g.schedulePendingMediaRequest(m.MessageID, part.GetActionMessageID())
+				}
+			}
+		}
 		return result, nil
 	}
 	log.Debug().
@@ -1575,7 +1791,7 @@ func (gc *GMClient) ConvertGoogleMessage(ctx context.Context, portal *bridgev2.P
 	isFirstPart := textPart == nil
 	for _, part := range m.MessageInfo {
 		data, ok := part.GetData().(*gmproto.MessageInfo_MediaContent)
-		if !ok {
+		if !ok || isUnsupportedRBMMedia(data.MediaContent) {
 			continue
 		}
 		var content event.MessageEventContent
@@ -1597,7 +1813,12 @@ func (gc *GMClient) ConvertGoogleMessage(ctx context.Context, portal *bridgev2.P
 				MsgType: event.MsgNotice,
 				Body:    fmt.Sprintf("Waiting for attachment %s", data.MediaContent.GetMediaName()),
 			}
-		} else if contentPtr, mediaID, isThumbnail, err := gc.convertGoogleMedia(ctx, portal, intent, data.MediaContent); err != nil {
+			if !dontBridge &&
+				isCompletedMessageStatus(m.GetMessageStatus().GetStatus()) &&
+				time.Since(time.UnixMicro(m.GetTimestamp())) < pendingMediaMaxAge {
+				gc.schedulePendingMediaRequest(m.MessageID, part.GetActionMessageID())
+			}
+		} else if contentPtr, mediaID, isThumbnail, err := gc.convertGoogleMedia(ctx, portal, intent, m.MessageID, data.MediaContent, dbMeta); err != nil {
 			dbMeta.MediaFailed = isPermanentMediaError(err)
 			dbMeta.MediaPending = !dbMeta.MediaFailed
 			dbMeta.MediaID = mediaID
@@ -1612,7 +1833,8 @@ func (gc *GMClient) ConvertGoogleMessage(ctx context.Context, portal *bridgev2.P
 				Str("part_id", part.GetActionMessageID()).
 				Str("media_id", mediaID).
 				Bool("is_thumbnail", isThumbnail).
-				Msg("Reuploaded media from Google Messages")
+				Bool("direct_media", len(dbMeta.MediaKey) > 0).
+				Msg("Converted media from Google Messages")
 			if isThumbnail {
 				go gc.requestFullMedia(ctx, m.MessageID, part.GetActionMessageID())
 			}
@@ -1653,7 +1875,9 @@ func (gc *GMClient) convertGoogleMedia(
 	ctx context.Context,
 	portal *bridgev2.Portal,
 	intent bridgev2.MatrixAPI,
+	messageID string,
 	msg *gmproto.MediaContent,
+	dbMeta *MessageMetadata,
 ) (content *event.MessageEventContent, mediaID string, isThumbnail bool, mainErr error) {
 	content = &event.MessageEventContent{
 		MsgType: event.MsgFile,
@@ -1697,6 +1921,21 @@ func (gc *GMClient) convertGoogleMedia(
 		}
 		content.MSC3245Voice = &event.MSC3245Voice{}
 	}
+	if directMIME := cmp.Or(content.Info.MimeType, senderMime); gc.Main.directMedia && msg.MediaID != "" && dbMeta.MediaPartID != "" && directMIME != "" && !needAudioConvert {
+		directID := encodeDirectMediaID(gc.UserLogin.ID, messageID, dbMeta.MediaPartID, msg.MediaID)
+		content.URL, content.File, mainErr = portal.Bridge.GenerateContentURI(ctx, portal.MXID, directID)
+		if mainErr == nil {
+			content.Info.MimeType = directMIME
+			dbMeta.MediaKey, dbMeta.MediaMIME = msg.DecryptionKey, content.Info.MimeType
+			dbMeta.MediaIDs = []string{msg.MediaID}
+			content.Info.Size = int(msg.Size)
+			if !strings.ContainsRune(content.Body, '.') {
+				content.Body += exmime.ExtensionFromMimetype(content.Info.MimeType)
+			}
+			return content, msg.MediaID, false, nil
+		}
+		zerolog.Ctx(ctx).Warn().Err(mainErr).Msg("Failed to generate direct media URI, falling back to reupload")
+	}
 	requireFile := content.Info.MimeType == "" || needAudioConvert
 	mediaID = cmp.Or(msg.MediaID, msg.ThumbnailMediaID)
 	content.URL, content.File, mainErr = intent.UploadMediaStream(ctx, portal.MXID, msg.Size, requireFile, func(file io.Writer) (*bridgev2.FileStreamResult, error) {
@@ -1704,10 +1943,10 @@ func (gc *GMClient) convertGoogleMedia(
 		var err error
 		if msg.MediaID != "" {
 			mediaID = msg.MediaID
-			data, err = gc.Client.DownloadMedia(ctx, msg.MediaID, msg.DecryptionKey)
+			data, _, err = gc.Client.DownloadMedia(ctx, msg.MediaID, msg.DecryptionKey)
 		} else if msg.ThumbnailMediaID != "" {
 			mediaID = msg.ThumbnailMediaID
-			data, err = gc.Client.DownloadMedia(ctx, msg.ThumbnailMediaID, msg.ThumbnailDecryptionKey)
+			data, _, err = gc.Client.DownloadMedia(ctx, msg.ThumbnailMediaID, msg.ThumbnailDecryptionKey)
 			isThumbnail = true
 		} else if len(msg.GetMediaData()) > 0 {
 			mediaID = "inline"
@@ -1775,13 +2014,123 @@ func isPermanentMediaError(err error) bool {
 	return errors.Is(err, bridgev2.ErrMediaTooLarge) || errors.Is(err, bridgev2.ErrMediaConvertFailed)
 }
 
+const (
+	pendingMediaRequestDelay = 1 * time.Minute
+	pendingMediaMaxAge       = 24 * time.Hour
+)
+
 type fullMediaRequestKey struct {
 	MessageID       string
 	ActionMessageID string
 }
 
+func isCompletedMessageStatus(status gmproto.MessageStatusType) bool {
+	switch status {
+	case gmproto.MessageStatusType_OUTGOING_COMPLETE, gmproto.MessageStatusType_OUTGOING_DELIVERED, gmproto.MessageStatusType_OUTGOING_DISPLAYED,
+		gmproto.MessageStatusType_INCOMING_COMPLETE, gmproto.MessageStatusType_INCOMING_DELIVERED, gmproto.MessageStatusType_INCOMING_DISPLAYED:
+		return true
+	default:
+		return false
+	}
+}
+
+func (gc *GMClient) schedulePendingMediaRequest(messageID, actionMessageID string) {
+	if actionMessageID == "" {
+		return
+	}
+	key := fullMediaRequestKey{MessageID: messageID, ActionMessageID: actionMessageID}
+	if !gc.pendingMediaReqs.Add(key) {
+		return
+	}
+	time.AfterFunc(pendingMediaRequestDelay, func() {
+		gc.requestPendingMedia(key)
+	})
+}
+
+func (gc *GMClient) requestPendingMedia(key fullMediaRequestKey) {
+	defer gc.pendingMediaReqs.Remove(key)
+	cli := gc.Client
+	if cli == nil || !cli.IsLoggedIn() {
+		return
+	}
+	log := gc.UserLogin.Log.With().
+		Str("action", "request pending media").
+		Str("message_id", key.MessageID).
+		Str("part_id", key.ActionMessageID).
+		Logger()
+	ctx := log.WithContext(gc.Main.br.BackgroundCtx)
+	parts, err := gc.Main.br.DB.Message.GetAllPartsByID(ctx, gc.UserLogin.ID, gc.MakeMessageID(key.MessageID))
+	if err != nil {
+		log.Err(err).Msg("Failed to check message parts before requesting pending media")
+		return
+	}
+	part := DBMessages(parts).findMediaPart(key.ActionMessageID)
+	if part == nil {
+		return
+	}
+	meta := part.Metadata.(*MessageMetadata)
+	if !meta.MediaPending || meta.MediaID != "" {
+		return
+	}
+	if !gc.PhoneResponding {
+		return
+	}
+	msg, err := cli.GetFullSizeImage(ctx, key.MessageID, key.ActionMessageID)
+	if err != nil {
+		log.Err(err).Msg("Failed to request pending media")
+		return
+	}
+	log.Debug().Msg("Requested pending media")
+	gc.queueFetchedFullMedia(ctx, msg, key.MessageID, key.ActionMessageID)
+}
+
+func (gc *GMClient) queueFetchedFullMedia(ctx context.Context, msg *gmproto.Message, messageID, actionMessageID string) {
+	if msg == nil ||
+		msg.GetMessageID() != messageID ||
+		msg.GetConversationID() == "" ||
+		msg.GetMessageStatus().GetStatus() == gmproto.MessageStatusType_MESSAGE_DELETED {
+		return
+	}
+	var mediaID string
+	for _, part := range msg.GetMessageInfo() {
+		if part.GetActionMessageID() == actionMessageID {
+			mediaID = part.GetMediaContent().GetMediaID()
+			break
+		}
+	}
+	if mediaID == "" {
+		return
+	}
+	parts, err := gc.Main.br.DB.Message.GetAllPartsByID(ctx, gc.UserLogin.ID, gc.MakeMessageID(messageID))
+	if err != nil {
+		return
+	}
+	existingPart := DBMessages(parts).findMediaPart(actionMessageID)
+	if existingPart == nil {
+		return
+	}
+	existingMeta := existingPart.Metadata.(*MessageMetadata)
+	if existingMeta.MediaID == mediaID || slices.Contains(existingMeta.MediaIDs, mediaID) {
+		return
+	}
+	wrapped := &libgm.WrappedMessage{
+		Message: msg,
+	}
+	gc.runInMessageOrder(func() {
+		gc.deduplicateDMBeforePortalCreation(ctx, wrapped)
+		gc.Main.br.QueueRemoteEvent(gc.UserLogin, &MessageEvent{
+			WrappedMessage: wrapped,
+			g:              gc,
+		})
+	})
+}
+
 func (gc *GMClient) requestFullMedia(ctx context.Context, messageID, actionMessageID string) {
 	if actionMessageID == "" {
+		return
+	}
+	cli := gc.Client
+	if cli == nil || !cli.IsLoggedIn() {
 		return
 	}
 	log := zerolog.Ctx(ctx)
@@ -1794,18 +2143,19 @@ func (gc *GMClient) requestFullMedia(ctx context.Context, messageID, actionMessa
 			Msg("Not re-requesting full size media")
 		return
 	}
-	_, err := gc.Client.GetFullSizeImage(ctx, messageID, actionMessageID)
+	msg, err := cli.GetFullSizeImage(ctx, messageID, actionMessageID)
 	if err != nil {
 		log.Err(err).
 			Str("action", "request full size media").
 			Str("message_id", messageID).
 			Str("part_id", actionMessageID).
 			Msg("Failed to request full media")
-	} else {
-		log.Debug().
-			Str("action", "request full size media").
-			Str("message_id", messageID).
-			Str("part_id", actionMessageID).
-			Msg("Requested full size media")
+		return
 	}
+	log.Debug().
+		Str("action", "request full size media").
+		Str("message_id", messageID).
+		Str("part_id", actionMessageID).
+		Msg("Requested full size media")
+	gc.queueFetchedFullMedia(ctx, msg, messageID, actionMessageID)
 }

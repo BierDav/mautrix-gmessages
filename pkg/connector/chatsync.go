@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -38,6 +39,120 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
+const (
+	reconnectSyncCount = 25
+	chatListPageSize   = 25
+	// chatListSyncPageDelay spaces out the chats synced once per login, so room creation and
+	// backfill requests for large inboxes don't all hit the phone at once.
+	chatListSyncPageDelay = 30 * time.Second
+)
+
+type listConversationsFunc func(context.Context, *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
+
+type folderSyncLimit struct {
+	Folder gmproto.ListConversationsRequest_Folder
+	Limit  int
+}
+
+func (c *Config) syncFolderLimits() []folderSyncLimit {
+	return []folderSyncLimit{
+		{Folder: gmproto.ListConversationsRequest_INBOX, Limit: c.InitialChatSyncCount},
+		{Folder: gmproto.ListConversationsRequest_ARCHIVE, Limit: c.InitialArchiveSyncCount},
+	}
+}
+
+func recentSyncLimit(limit int) int {
+	if limit < 0 || limit > reconnectSyncCount {
+		return reconnectSyncCount
+	}
+	return limit
+}
+
+func (c *Config) recentSyncFolders() []folderSyncLimit {
+	var folders []folderSyncLimit
+	for _, folder := range c.syncFolderLimits() {
+		if limit := recentSyncLimit(folder.Limit); limit > 0 {
+			folders = append(folders, folderSyncLimit{Folder: folder.Folder, Limit: limit})
+		}
+	}
+	return folders
+}
+
+// initialSyncFolders returns the folders to page through once per login. Folders that are
+// disabled or already fully covered by the per-connection sync are skipped.
+func (c *Config) initialSyncFolders() []folderSyncLimit {
+	var folders []folderSyncLimit
+	for _, folder := range c.syncFolderLimits() {
+		if folder.Limit < 0 || folder.Limit > reconnectSyncCount {
+			folders = append(folders, folder)
+		}
+	}
+	return folders
+}
+
+func listRecentConversations(ctx context.Context, list listConversationsFunc, folders []folderSyncLimit) ([]*gmproto.Conversation, error) {
+	var convs []*gmproto.Conversation
+	for _, folder := range folders {
+		resp, err := list(ctx, &gmproto.ListConversationsRequest{
+			Count:  int64(folder.Limit),
+			Folder: folder.Folder,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to list %s conversations: %w", folder.Folder, err)
+		}
+		convs = append(convs, resp.GetConversations()...)
+	}
+	return convs, nil
+}
+
+// listConversationPages lists up to limit conversations in the folder by following the
+// response cursor, waiting pageDelay before fetching each page after the first. A negative
+// limit lists the whole folder.
+func listConversationPages(ctx context.Context, list listConversationsFunc, folder gmproto.ListConversationsRequest_Folder, limit int, pageDelay time.Duration) iter.Seq2[[]*gmproto.Conversation, error] {
+	return func(yield func([]*gmproto.Conversation, error) bool) {
+		var cursor *gmproto.Cursor
+		var listed int
+		for limit < 0 || listed < limit {
+			if listed > 0 && pageDelay > 0 {
+				select {
+				case <-time.After(pageDelay):
+				case <-ctx.Done():
+					yield(nil, ctx.Err())
+					return
+				}
+			}
+			count := chatListPageSize
+			if limit >= 0 {
+				count = min(count, limit-listed)
+			}
+			resp, err := list(ctx, &gmproto.ListConversationsRequest{
+				Count:  int64(count),
+				Folder: folder,
+				Cursor: cursor,
+			})
+			if err != nil {
+				yield(nil, fmt.Errorf("failed to list %s conversations: %w", folder, err))
+				return
+			}
+			page := resp.GetConversations()
+			if limit >= 0 && listed+len(page) > limit {
+				page = page[:limit-listed]
+			}
+			listed += len(page)
+			next := resp.GetCursor()
+			zerolog.Ctx(ctx).Debug().
+				Stringer("folder", folder).
+				Int("page_count", len(page)).
+				Bool("has_next_page", next != nil).
+				Msg("Listed chat list page")
+			if !yield(page, nil) || len(page) == 0 || next == nil || proto.Equal(next, cursor) {
+				return
+			}
+			cursor = next
+		}
+	}
+}
+
 func (gc *GMClient) SyncConversations(ctx context.Context, lastDataReceived time.Time, minimalSync bool) (foundGap bool, err error) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -51,19 +166,16 @@ func (gc *GMClient) SyncConversations(ctx context.Context, lastDataReceived time
 	defer gc.syncingConversations.Store(false)
 	log := zerolog.Ctx(ctx)
 	log.Info().Msg("Fetching conversation list")
-	resp, err := gc.Client.ListConversations(ctx, &gmproto.ListConversationsRequest{
-		Count:  int64(gc.Main.Config.InitialChatSyncCount),
-		Folder: gmproto.ListConversationsRequest_INBOX,
-	})
+	convs, err := listRecentConversations(ctx, gc.Client.ListConversations, gc.Main.Config.recentSyncFolders())
 	if err != nil {
 		log.Err(err).Msg("Failed to get conversation list")
 		return false, err
 	}
 	gc.lastConversationList.Store(time.Now().UnixMilli())
-	log.Info().Int("count", len(resp.GetConversations())).Msg("Syncing conversations")
+	log.Info().Int("count", len(convs)).Msg("Syncing conversations")
 	var newestMessageTS time.Time
 	if !lastDataReceived.IsZero() {
-		for _, conv := range resp.GetConversations() {
+		for _, conv := range convs {
 			lastMessageTS := time.UnixMicro(conv.GetLastMessageTimestamp())
 			if lastMessageTS.After(newestMessageTS) {
 				newestMessageTS = lastMessageTS
@@ -86,25 +198,108 @@ func (gc *GMClient) SyncConversations(ctx context.Context, lastDataReceived time
 		gc.lastDataReceived = newestMessageTS
 	}
 	if minimalSync {
-		gc.syncReadState(ctx, resp.GetConversations())
+		gc.syncReadState(ctx, convs)
 		log.Debug().Msg("Minimal sync with no recent messages, not syncing conversations")
 		return
 	}
-	for _, conv := range resp.GetConversations() {
+	for _, conv := range convs {
 		gc.chatInfoCache.GetOrSet(conv.ConversationID, conv)
 		gc.syncConversation(ctx, conv, "sync")
+	}
+	if !gc.Meta.IsChatListSynced() {
+		go gc.syncChatList(ctx)
 	}
 	return
 }
 
-func (gc *GMClient) resyncAfterDataResume(ctx context.Context, lastDataReceived time.Time) {
-	if lastDataReceived.IsZero() || gc.syncingConversations.Load() {
+func (gc *GMClient) syncChatList(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if !gc.stopChatListSync.CompareAndSwap(nil, &cancel) {
 		return
 	}
-	zerolog.Ctx(ctx).Debug().
-		Time("last_data_received", lastDataReceived).
-		Msg("Data resumed after quiet period, checking for missed events")
-	gc.syncMissedEvents(ctx, lastDataReceived, true)
+	defer gc.stopChatListSync.CompareAndSwap(&cancel, nil)
+	if !gc.ready {
+		return
+	}
+	log := gc.UserLogin.Log.With().Str("action", "sync chat list").Logger()
+	ctx = log.WithContext(ctx)
+	defer func() {
+		if v := recover(); v != nil {
+			log.Err(exerrors.RecoverToError(v)).
+				Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
+				Msg("Chat list sync panicked")
+		}
+	}()
+	var chatCount int
+	for _, folder := range gc.Main.Config.initialSyncFolders() {
+		if chatCount > 0 {
+			select {
+			case <-time.After(chatListSyncPageDelay):
+			case <-ctx.Done():
+				return
+			}
+		}
+		log.Info().Stringer("folder", folder.Folder).Int("limit", folder.Limit).Msg("Syncing chat list folder")
+		for page, err := range listConversationPages(ctx, gc.Client.ListConversations, folder.Folder, folder.Limit, chatListSyncPageDelay) {
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Err(err).Stringer("folder", folder.Folder).Int("chat_count", chatCount).Msg("Failed to sync chat list")
+				}
+				return
+			}
+			for _, conv := range page {
+				gc.chatInfoCache.GetOrSet(conv.ConversationID, conv)
+				gc.syncConversation(ctx, conv, "sync")
+			}
+			chatCount += len(page)
+		}
+	}
+	if !gc.Meta.MarkChatListSynced(ctx) {
+		return
+	}
+	if err := gc.UserLogin.Save(ctx); err != nil {
+		log.Err(err).Msg("Failed to save user login after initial chat list sync")
+	}
+	log.Info().Int("chat_count", chatCount).Msg("Initial chat list sync complete")
+}
+
+func (gc *GMClient) resyncAfterDataResume(ctx context.Context, lastDataReceived time.Time) {
+	if lastDataReceived.IsZero() {
+		return
+	}
+	gc.runInMessageOrder(func() {
+		zerolog.Ctx(ctx).Debug().
+			Time("last_data_received", lastDataReceived).
+			Msg("Data resumed after quiet period, checking for missed events")
+		gc.syncMissedEvents(ctx, lastDataReceived, true)
+	})
+}
+
+func (gc *GMClient) endPushThrottle(ctx context.Context, fallbackAnchor time.Time) {
+	gc.resetPushStream()
+	gc.pushThrottled.Store(false)
+	gc.lastPushThrottleEnd = time.Now()
+	anchor := gc.pushThrottleAnchor
+	if anchor.IsZero() || (!fallbackAnchor.IsZero() && fallbackAnchor.Before(anchor)) {
+		anchor = fallbackAnchor
+	}
+	gc.pushThrottleStarted = time.Time{}
+	gc.pushThrottleAnchor = time.Time{}
+	gc.resyncAfterPushThrottle(ctx, anchor)
+	go gc.resyncChatsWithPendingSends(context.WithoutCancel(ctx))
+}
+
+func (gc *GMClient) resyncAfterPushThrottle(ctx context.Context, anchor time.Time) {
+	if anchor.IsZero() {
+		return
+	}
+	gc.runInMessageOrder(func() {
+		zerolog.Ctx(ctx).Debug().
+			Time("last_data_received", anchor).
+			Msg("Push throttling ended, checking for missed events")
+		gc.syncMissedEvents(ctx, anchor, true)
+	})
 }
 
 func (gc *GMClient) syncMissedEvents(ctx context.Context, lastDataReceived time.Time, minimalSync bool) {
@@ -124,9 +319,9 @@ type pendingSend struct {
 const browserActiveReadSyncInterval = 1 * time.Hour
 
 const (
-	pendingSendTrackMaxAge      = 1 * time.Hour
-	pendingSendResyncDelay      = 15 * time.Second
-	pendingSendResyncExtraChats = 10
+	pendingSendTrackMaxAge = 1 * time.Hour
+	pendingSendResyncDelay = 15 * time.Second
+	pushThrottleDrainGrace = 2 * time.Second
 )
 
 func (gc *GMClient) trackPendingSend(txnID networkid.TransactionID, convID string) {
@@ -164,11 +359,16 @@ func (gc *GMClient) pendingSendChats() map[string]struct{} {
 // resyncChatsWithPendingSends is triggered when the phone reports that it has stopped
 // throttling pushes. Grab any pending sends without echos and sync those conversations.
 func (gc *GMClient) resyncChatsWithPendingSends(ctx context.Context) {
+	if !gc.pendingSendResyncPending.CompareAndSwap(false, true) {
+		return
+	}
 	select {
 	case <-time.After(pendingSendResyncDelay):
 	case <-ctx.Done():
+		gc.pendingSendResyncPending.Store(false)
 		return
 	}
+	gc.pendingSendResyncPending.Store(false)
 	convIDs := gc.pendingSendChats()
 	if len(convIDs) == 0 {
 		return
@@ -179,26 +379,24 @@ func (gc *GMClient) resyncChatsWithPendingSends(ctx context.Context) {
 	}
 	log := gc.UserLogin.Log.With().Str("action", "resync chats with pending sends").Logger()
 	ctx = log.WithContext(ctx)
-	count := max(len(convIDs)+pendingSendResyncExtraChats, gc.Main.Config.InitialChatSyncCount)
 	log.Debug().
 		Int("pending_chat_count", len(convIDs)).
-		Int("list_count", count).
 		Msg("Push throttling ended with sends still waiting for an echo, resyncing affected chats")
-	resp, err := cli.ListConversations(ctx, &gmproto.ListConversationsRequest{
-		Count:  int64(count),
-		Folder: gmproto.ListConversationsRequest_INBOX,
-	})
-	if err != nil {
-		log.Err(err).Msg("Failed to list conversations to resync pending sends")
-		return
-	}
 	var resynced int
-	for _, conv := range resp.GetConversations() {
-		if _, ok := convIDs[conv.GetConversationID()]; !ok {
+	for convID := range convIDs {
+		conv, err := cli.GetConversation(ctx, convID)
+		if err != nil {
+			log.Err(err).Str("conversation_id", convID).Msg("Failed to get conversation to resync pending sends")
+			continue
+		} else if conv == nil {
 			continue
 		}
-		delete(convIDs, conv.GetConversationID())
-		gc.chatInfoCache.Set(conv.GetConversationID(), conv)
+		switch conv.GetStatus() {
+		case gmproto.ConversationStatus_ACTIVE, gmproto.ConversationStatus_ARCHIVED, gmproto.ConversationStatus_KEEP_ARCHIVED:
+		default:
+			continue
+		}
+		gc.chatInfoCache.Set(convID, conv)
 		gc.Main.br.QueueRemoteEvent(gc.UserLogin, &GMChatResync{
 			g:             gc,
 			Conv:          conv,
@@ -209,7 +407,7 @@ func (gc *GMClient) resyncChatsWithPendingSends(ctx context.Context) {
 	}
 	log.Debug().
 		Int("resynced", resynced).
-		Int("not_in_conversation_list", len(convIDs)).
+		Int("failed", len(convIDs)-resynced).
 		Msg("Queued backfills for chats with pending sends")
 }
 
@@ -273,6 +471,13 @@ func (gc *GMClient) recoverReceiveStall(ctx context.Context) {
 	}
 }
 
+func markedUnreadTS(v *gmproto.Conversation) int64 {
+	if v.Unread && v.MarkedUnreadTimestamp != 0 && v.MarkedUnreadTimestamp >= v.LastMessageTimestamp {
+		return v.MarkedUnreadTimestamp
+	}
+	return 0
+}
+
 func (gc *GMClient) syncConversationMeta(v *gmproto.Conversation) (meta *conversationMeta, suspiciousUnmarkedSpam bool) {
 	gc.conversationMetaLock.Lock()
 	defer gc.conversationMetaLock.Unlock()
@@ -325,7 +530,7 @@ func (gc *GMClient) syncConversation(ctx context.Context, v *gmproto.Conversatio
 	log.Debug().Any("conversation_data", convCopy).Msg("Got conversation update")
 	switch v.Status {
 	case gmproto.ConversationStatus_ACTIVE, gmproto.ConversationStatus_ARCHIVED, gmproto.ConversationStatus_KEEP_ARCHIVED:
-		err := gc.deduplicateDM(ctx, v)
+		err := gc.deduplicateDM(ctx, v, jsontime.UMicroInt(v.LastMessageTimestamp))
 		if errors.Is(err, errDontSyncConversation) {
 			return
 		} else if err != nil {
@@ -333,37 +538,100 @@ func (gc *GMClient) syncConversation(ctx context.Context, v *gmproto.Conversatio
 			return
 		}
 	}
-	allowBackfill := time.Since(time.UnixMicro(v.LastMessageTimestamp)) > 5*time.Minute
+	fromChatList := source == "sync"
+	allowBackfill := fromChatList || time.Since(time.UnixMicro(v.LastMessageTimestamp)) > 5*time.Minute
 	var gen uint64
 	if allowBackfill {
 		gc.conversationMetaLock.Lock()
+		gen = meta.resyncGen.Add(1)
 		if v.LastMessageTimestamp >= meta.newestConvTS {
 			meta.newestConvTS = v.LastMessageTimestamp
-			gen = meta.resyncGen.Add(1)
+			meta.newestGen.Store(gen)
 		}
 		gc.conversationMetaLock.Unlock()
 	}
-	go gc.syncConversationBackground(log.WithContext(ctx), v, meta, allowBackfill, gen)
+	predatesLogin := source == "event" && time.UnixMicro(v.LastMessageTimestamp).Before(gc.Meta.LoggedInAt.Time)
+	if fromChatList {
+		gc.syncConversationBackground(log.WithContext(ctx), v, meta, allowBackfill, predatesLogin, gen)
+	} else {
+		go gc.syncConversationBackground(log.WithContext(ctx), v, meta, allowBackfill, predatesLogin, gen)
+	}
 }
 
 func (gc *GMClient) makeReadReceipt(v *gmproto.Conversation, meta *conversationMeta) *simplevent.Receipt {
 	return &simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
-			Type:      bridgev2.RemoteEventReadReceipt,
-			PortalKey: gc.portalKeyForConv(v),
-			Sender:    bridgev2.EventSender{IsFromMe: true},
+			Type:           bridgev2.RemoteEventReadReceipt,
+			PortalKey:      gc.portalKeyForConv(v),
+			Sender:         bridgev2.EventSender{IsFromMe: true},
+			PostHandleFunc: clearMarkedUnread,
 		},
 		LastTarget: gc.MakeMessageID(meta.readUpTo),
 		ReadUpTo:   meta.readUpToTS,
 	}
 }
 
+type GMMarkUnread struct {
+	simplevent.MarkUnread
+	g         *GMClient
+	Timestamp int64
+}
+
+var (
+	_ bridgev2.RemotePreHandlerWithResult = (*GMMarkUnread)(nil)
+	_ bridgev2.RemotePostHandler          = (*GMMarkUnread)(nil)
+)
+
+func (evt *GMMarkUnread) PreHandleWithResult(ctx context.Context, portal *bridgev2.Portal) *bridgev2.EventHandlingResult {
+	if portal.Metadata.(*PortalMetadata).MarkedUnreadTS == evt.Timestamp {
+		return &bridgev2.EventHandlingResultIgnored
+	}
+	return nil
+}
+
+func (evt *GMMarkUnread) PostHandleWithResult(ctx context.Context, portal *bridgev2.Portal, res bridgev2.EventHandlingResult) bridgev2.EventHandlingResult {
+	if res.Success {
+		portal.Metadata.(*PortalMetadata).MarkedUnreadTS = evt.Timestamp
+		if err := portal.Save(ctx); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to save portal after bridging mark unread")
+		}
+	}
+	return res
+}
+
+func clearMarkedUnread(ctx context.Context, portal *bridgev2.Portal) {
+	meta := portal.Metadata.(*PortalMetadata)
+	if meta.MarkedUnreadTS == 0 {
+		return
+	}
+	meta.MarkedUnreadTS = 0
+	if err := portal.Save(ctx); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to save portal after clearing mark unread")
+	}
+}
+
+func (gc *GMClient) queueMarkUnread(v *gmproto.Conversation) {
+	ts := markedUnreadTS(v)
+	if ts == 0 {
+		return
+	}
+	gc.Main.br.QueueRemoteEvent(gc.UserLogin, &GMMarkUnread{
+		MarkUnread: simplevent.MarkUnread{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventMarkUnread,
+				PortalKey: gc.portalKeyForConv(v),
+				Sender:    bridgev2.EventSender{IsFromMe: true},
+			},
+			Unread: true,
+		},
+		g:         gc,
+		Timestamp: ts,
+	})
+}
+
 func (gc *GMClient) syncReadState(ctx context.Context, convs []*gmproto.Conversation) {
 	markedRead := 0
 	for _, conv := range convs {
-		if conv.Unread {
-			continue
-		}
 		switch conv.Status {
 		case gmproto.ConversationStatus_SPAM_FOLDER, gmproto.ConversationStatus_DELETED, gmproto.ConversationStatus_TRASH_FOLDER:
 			continue
@@ -371,9 +639,14 @@ func (gc *GMClient) syncReadState(ctx context.Context, convs []*gmproto.Conversa
 		if cached, ok := gc.chatInfoCache.Get(conv.ConversationID); ok && cached.LastMessageTimestamp > conv.LastMessageTimestamp {
 			continue
 		}
+		if conv.Unread {
+			gc.syncConversationMeta(conv)
+			gc.queueMarkUnread(conv)
+			continue
+		}
 		gc.conversationMetaLock.Lock()
 		existing, ok := gc.conversationMeta[conv.ConversationID]
-		wasUnread := ok && existing.unread
+		wasUnread := !ok || existing.unread
 		gc.conversationMetaLock.Unlock()
 		if !wasUnread {
 			continue
@@ -447,12 +720,13 @@ func (gc *GMClient) wereMessagesQueued(convID string, msgIDs ...string) bool {
 	return true
 }
 
-func (gc *GMClient) syncConversationBackground(ctx context.Context, v *gmproto.Conversation, meta *conversationMeta, allowBackfill bool, gen uint64) {
+func (gc *GMClient) syncConversationBackground(ctx context.Context, v *gmproto.Conversation, meta *conversationMeta, allowBackfill, predatesLogin bool, gen uint64) {
 	log := zerolog.Ctx(ctx)
 	evt := &GMChatResync{
 		g:             gc,
 		Conv:          v,
 		AllowBackfill: allowBackfill,
+		predatesLogin: predatesLogin,
 		meta:          meta,
 		gen:           gen,
 	}
@@ -462,6 +736,7 @@ func (gc *GMClient) syncConversationBackground(ctx context.Context, v *gmproto.C
 		// Don't send read/backfill events if the chat is being deleted
 		return
 	}
+	gc.queueMarkUnread(v)
 	var markReadEvt *simplevent.Receipt
 	if !v.Unread && v.LastMessageTimestamp != 0 {
 		markReadEvt = gc.makeReadReceipt(v, meta)
@@ -630,14 +905,13 @@ func (gc *GMClient) dmConversationSIM(ctx context.Context, receiver networkid.Us
 	return firstKnownSIM(cached, persisted)
 }
 
-func (gc *GMClient) deduplicateDM(ctx context.Context, evt *gmproto.Conversation) error {
+func (gc *GMClient) deduplicateDM(ctx context.Context, evt *gmproto.Conversation, lastMessageTS jsontime.UnixMicro) error {
 	phoneNumber := dmDedupKey(getOtherUserPhone(evt), evt.GetDefaultOutgoingID(), gc.Main.Config.SplitDMsBySIM)
 	if phoneNumber == "" {
 		return nil
 	}
 	portalKey := gc.MakePortalKey(evt.ConversationID)
 	portalID := portalKey.ID
-	lastMessageTS := jsontime.UMicroInt(evt.LastMessageTimestamp)
 	log := zerolog.Ctx(ctx).With().
 		Str("action", "deduplicate dm").
 		Str("phone_number", phoneNumber).
@@ -818,6 +1092,7 @@ type GMChatResync struct {
 
 	AllowBackfill bool
 	OnlyBackfill  bool
+	predatesLogin bool
 
 	meta *conversationMeta
 	gen  uint64
@@ -850,10 +1125,10 @@ func (evt *GMChatResync) ShouldCreatePortal() bool {
 		return false
 	}
 	switch evt.Conv.GetStatus() {
-	case gmproto.ConversationStatus_ACTIVE, gmproto.ConversationStatus_ARCHIVED:
+	case gmproto.ConversationStatus_ACTIVE, gmproto.ConversationStatus_ARCHIVED, gmproto.ConversationStatus_KEEP_ARCHIVED:
 		// continue to other checks
 	default:
-		// Don't create portal for keep_archived/spam/blocked/deleted
+		// Don't create portal for spam/blocked/deleted
 		return false
 	}
 	return true
@@ -884,13 +1159,17 @@ func (evt *GMChatResync) GetChatInfo(ctx context.Context, portal *bridgev2.Porta
 	if evt.OnlyBackfill {
 		return nil, nil
 	}
-	return evt.g.wrapChatInfo(ctx, evt.Conv)
+	info, err := evt.g.wrapChatInfo(ctx, evt.Conv)
+	if err == nil && evt.predatesLogin {
+		info.UserLocal.DoneOnCreate = true
+	}
+	return info, err
 }
 
 func (evt *GMChatResync) CheckNeedsBackfill(ctx context.Context, latestMessage *database.Message) (bool, error) {
 	if !evt.AllowBackfill {
 		return false, nil
-	} else if evt.meta != nil && evt.gen != 0 && evt.meta.resyncGen.Load() != evt.gen {
+	} else if evt.meta != nil && evt.gen != 0 && evt.meta.newestGen.Load() != evt.gen {
 		zerolog.Ctx(ctx).Debug().
 			Str("conv_latest_message_id", evt.Conv.LatestMessageID).
 			Msg("Not backfilling chat as a newer conversation update was received")

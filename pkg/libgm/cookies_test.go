@@ -2,8 +2,8 @@ package libgm
 
 import (
 	"context"
+	"maps"
 	"net/http"
-	"slices"
 	"testing"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
@@ -15,37 +15,32 @@ func responseSettingCookies(cookies ...string) *http.Response {
 	return &http.Response{Header: http.Header{"Set-Cookie": cookies}}
 }
 
-func TestUpdateCookiesFromResponse(t *testing.T) {
-	ad := &AuthData{Cookies: map[string]string{"SID": "sid", "__Secure-1PSIDTS": "old", "SAPISID": "sapisid"}}
-	changed := ad.UpdateCookiesFromResponse(responseSettingCookies(
-		"__Secure-1PSIDTS=new; Domain=.google.com; Path=/; Secure",
-		"SID=sid; Domain=.google.com",                                          // unchanged
-		"NID=fresh; Domain=.google.com",                                        // new
-		"SAPISID=; Domain=.google.com; Max-Age=0",                              // deleted: ignored
-		"HSID=gone; Domain=.google.com; Expires=Thu, 01 Jan 1970 00:00:00 GMT", // expired: ignored
+// A response that takes away a cookie the session needs changes neither the cookies the client sends nor the
+// saved ones: whether the session is gone is up to the auth recovery, which needs them to find out.
+func TestClientKeepsRequiredCookies(t *testing.T) {
+	fake := newFakeGoogle(t)
+	cli, rec := newTestGoogleClient(t, fake)
+	before := maps.Clone(cli.AuthData.Cookies)
+	if before["SAPISID"] == "" {
+		t.Fatal("the test client has no SAPISID cookie")
+	}
+	gen := cli.sessionGen.Load()
+	cli.updateCookies(gen, responseSettingCookies(
+		"SAPISID=; Domain=.google.com; Max-Age=0",
+		"NID=signed-out; Domain=.google.com",
 	))
-	slices.Sort(changed)
-	if want := []string{"NID", "__Secure-1PSIDTS"}; !slices.Equal(changed, want) {
-		t.Errorf("changed %q, want %q", changed, want)
+	if !maps.Equal(cli.AuthData.Cookies, before) {
+		t.Errorf("cookies %v, want %v", cli.AuthData.Cookies, before)
 	}
-	want := map[string]string{"SID": "sid", "__Secure-1PSIDTS": "new", "SAPISID": "sapisid", "NID": "fresh"}
-	if len(ad.Cookies) != len(want) {
-		t.Errorf("cookies %v, want %v", ad.Cookies, want)
+	if n := rec.countOf(isEvent[*events.CookiesUpdated]); n != 0 {
+		t.Errorf("got %d CookiesUpdated events for a rejected response", n)
 	}
-	for name, value := range want {
-		if ad.Cookies[name] != value {
-			t.Errorf("cookie %s = %q, want %q", name, ad.Cookies[name], value)
-		}
+	cli.updateCookies(gen, responseSettingCookies("NID=fresh; Domain=.google.com"))
+	if cli.AuthData.Cookies["NID"] != "fresh" || cli.AuthData.Cookies["SAPISID"] != before["SAPISID"] {
+		t.Errorf("cookies after an accepted change: %v", cli.AuthData.Cookies)
 	}
-	if changed := ad.UpdateCookiesFromResponse(responseSettingCookies("SID=sid")); len(changed) != 0 {
-		t.Errorf("an unchanged cookie reported changes %q", changed)
-	}
-}
-
-func TestUpdateCookiesFromResponseWithoutCookieSession(t *testing.T) {
-	ad := &AuthData{}
-	if changed := ad.UpdateCookiesFromResponse(responseSettingCookies("NID=x")); changed != nil || ad.Cookies != nil {
-		t.Errorf("a session without cookies took cookies from a response: %q, %v", changed, ad.Cookies)
+	if n := rec.countOf(isEvent[*events.CookiesUpdated]); n != 1 {
+		t.Errorf("got %d CookiesUpdated events, want 1", n)
 	}
 }
 
@@ -64,13 +59,7 @@ func TestClientReportsCookieChanges(t *testing.T) {
 			t.Fatalf("request %d failed: %v", i+1, err)
 		}
 	}
-	var updates []*events.CookiesUpdated
-	for _, evt := range rec.snapshot() {
-		if u, ok := evt.(*events.CookiesUpdated); ok {
-			updates = append(updates, u)
-		}
-	}
-	if len(updates) != 1 || !slices.Equal(updates[0].Names, []string{"__Secure-1PSIDCC"}) {
-		t.Errorf("got CookiesUpdated events %+v, want one for __Secure-1PSIDCC", updates)
+	if n := rec.countOf(isEvent[*events.CookiesUpdated]); n != 1 {
+		t.Errorf("got %d CookiesUpdated events, want 1", n)
 	}
 }

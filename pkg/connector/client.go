@@ -26,6 +26,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exsync"
+	"go.mau.fi/util/jsontime"
+	"golang.org/x/sync/singleflight"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
@@ -40,6 +42,7 @@ type conversationMeta struct {
 	markedSpamAt          time.Time
 	cancelPendingBackfill atomic.Pointer[context.CancelFunc]
 	resyncGen             atomic.Uint64
+	newestGen             atomic.Uint64
 	newestConvTS          int64
 	unread                bool
 	readUpTo              string
@@ -56,33 +59,43 @@ type GMClient struct {
 	Client    *libgm.Client
 	Meta      *UserLoginMetadata
 
-	fullMediaRequests *exsync.Set[fullMediaRequestKey]
+	fullMediaRequests          *exsync.Set[fullMediaRequestKey]
+	pendingMediaReqs           *exsync.Set[fullMediaRequestKey]
+	directMediaRefreshes       singleflight.Group
+	directMediaRefreshWaiters  *exsync.Map[fullMediaRequestKey, chan *gmproto.MediaContent]
+	directMediaRefreshFailures *exsync.Map[fullMediaRequestKey, directMediaRefreshFailure]
 
-	longPollingError       error
-	browserInactiveType    status.BridgeStateErrorCode
-	SwitchedToGoogleLogin  bool
-	batteryLow             bool
-	mobileData             bool
-	PhoneResponding        bool
-	ready                  bool
-	sessionID              string
-	batteryLowAlertSent    time.Time
-	didHackySetActive      bool
-	noDataReceivedRecently bool
-	lastDataReceived       time.Time
-	syncingConversations   atomic.Bool
-	syncingMobileDatabase  atomic.Bool
-	pushThrottled          atomic.Bool
-	phoneHasNoSIM          atomic.Bool
-	stallRecoveryRunning   atomic.Bool
-	phoneCheckRunning      atomic.Bool
-	simRefreshedOnce       atomic.Bool
-	lastConversationList   atomic.Int64
-	pushStreamGen          atomic.Uint64
-	pushStreamStart        atomic.Int64
-	avatarFetchTimedOutAt  atomic.Int64
-	sessionSave            sessionSaver
-	reactivate             reactivator
+	longPollingError         error
+	browserInactiveType      status.BridgeStateErrorCode
+	SwitchedToGoogleLogin    bool
+	batteryLow               bool
+	mobileData               bool
+	PhoneResponding          bool
+	ready                    bool
+	sessionID                string
+	batteryLowAlertSent      time.Time
+	didHackySetActive        bool
+	noDataReceivedRecently   bool
+	lastDataReceived         time.Time
+	syncingConversations     atomic.Bool
+	syncingMobileDatabase    atomic.Bool
+	pushThrottled            atomic.Bool
+	pushThrottleStarted      time.Time
+	pushThrottleAnchor       time.Time
+	lastPushThrottleEnd      time.Time
+	pendingSendResyncPending atomic.Bool
+	phoneHasNoSIM            atomic.Bool
+	stallRecoveryRunning     atomic.Bool
+	phoneCheckRunning        atomic.Bool
+	simRefreshedOnce         atomic.Bool
+	lastConversationList     atomic.Int64
+	pushStreamGen            atomic.Uint64
+	pushStreamStart          atomic.Int64
+	avatarFetchTimedOutAt    atomic.Int64
+
+	lastAggressiveSetActive   atomic.Int64
+	aggressiveSetActiveStreak atomic.Int32
+	aggressiveSetActiveGen    atomic.Uint64
 
 	// portalSIMLock guards the SIM fields of portal metadata (see portalSIMState).
 	portalSIMLock sync.Mutex
@@ -98,6 +111,7 @@ type GMClient struct {
 	simMismatchNoticed   *exsync.Set[string]
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]
 	chatInfoFetchFailed  *exsync.Map[string, time.Time]
+	chatInfoErrors       *exsync.Map[string, chatInfoError]
 	conversationMeta     map[string]*conversationMeta
 	conversationMetaLock sync.Mutex
 
@@ -108,15 +122,26 @@ type GMClient struct {
 	pendingSends     map[networkid.TransactionID]pendingSend
 	pendingSendsLock sync.Mutex
 
-	messageQueue     chan *libgm.WrappedMessage
+	messageQueue     chan func()
 	stopMessageQueue atomic.Pointer[context.CancelFunc]
+	stopChatListSync atomic.Pointer[context.CancelFunc]
 
 	contactsFetchLock  sync.Mutex
+	contactsFetch      *contactFetch
 	contactsLock       sync.RWMutex
 	contactsFetchedAt  time.Time
 	cachedContacts     []*gmproto.Contact
 	contactsByNumber   map[string]*gmproto.Contact
+	contactsNextPage   string
+	contactPageTokens  map[string]struct{}
 	contactsRefreshing atomic.Bool
+
+	stickerLock           sync.Mutex
+	stickerPacks          []*gmproto.StickerPack
+	stickerPacksFetchedAt time.Time
+
+	// cookieLock orders saving updated cookies against clearing or replacing them
+	cookieLock sync.Mutex
 }
 
 var _ bridgev2.NetworkAPI = &GMClient{}
@@ -135,15 +160,20 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 		longPollingError:    errors.New("not connected"),
 		PhoneResponding:     true,
 		fullMediaRequests:   exsync.NewSet[fullMediaRequestKey](),
+		pendingMediaReqs:    exsync.NewSet[fullMediaRequestKey](),
 		conversationMeta:    make(map[string]*conversationMeta),
 		chatInfoCache:       exsync.NewMap[string, *gmproto.Conversation](),
 		simMismatchNoticed:  exsync.NewSet[string](),
 		chatInfoFetchFailed: exsync.NewMap[string, time.Time](),
+		chatInfoErrors:      exsync.NewMap[string, chatInfoError](),
 		pendingSends:        make(map[networkid.TransactionID]pendingSend),
 		dmsByPhone:          make(map[string]*gmdb.DirectConversation),
 		dmsByConv:           make(map[networkid.PortalID]*gmdb.DirectConversation),
 
-		messageQueue: make(chan *libgm.WrappedMessage, 128),
+		directMediaRefreshWaiters:  exsync.NewMap[fullMediaRequestKey, chan *gmproto.MediaContent](),
+		directMediaRefreshFailures: exsync.NewMap[fullMediaRequestKey, directMediaRefreshFailure](),
+
+		messageQueue: make(chan func(), 128),
 	}
 	convs, err := gc.DB.DirectConversation.GetAll(ctx, login.ID)
 	if err != nil {
@@ -167,8 +197,11 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 }
 
 func (gc *GMClient) Connect(ctx context.Context) {
-	gc.sessionSave.start()
 	gc.resetPushStream()
+	gc.pushThrottled.Store(false)
+	gc.pushThrottleStarted = time.Time{}
+	gc.pushThrottleAnchor = time.Time{}
+	gc.lastPushThrottleEnd = time.Time{}
 	go gc.handleMessageQueue(ctx)
 	if gc.Client == nil {
 		gc.UserLogin.BridgeState.Send(status.BridgeState{
@@ -200,6 +233,12 @@ func (gc *GMClient) Connect(ctx context.Context) {
 		return
 	}
 	gc.deleteEmptyIDPortal(ctx)
+	if gc.Meta.LoggedInAt.IsZero() {
+		gc.Meta.LoggedInAt = jsontime.UnixNow()
+		if err := gc.UserLogin.Save(ctx); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to save login time")
+		}
+	}
 	err := gc.Client.FetchConfig(ctx)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch config")
@@ -258,8 +297,6 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 }
 
 func (gc *GMClient) Disconnect() {
-	gc.stopSessionSave()
-	gc.reactivate.stop()
 	gc.stopSIMRefresh()
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
@@ -267,6 +304,13 @@ func (gc *GMClient) Disconnect() {
 	gc.SwitchedToGoogleLogin = false
 	gc.ready = false
 	gc.browserInactiveType = ""
+	gc.pushThrottled.Store(false)
+	if cancel := gc.stopChatListSync.Swap(nil); cancel != nil {
+		(*cancel)()
+	}
+	gc.lastAggressiveSetActive.Store(0)
+	gc.aggressiveSetActiveStreak.Store(0)
+	gc.aggressiveSetActiveGen.Add(1)
 	if cli := gc.Client; cli != nil {
 		cli.Disconnect()
 	}
@@ -290,6 +334,7 @@ func (gc *GMClient) NewClient() {
 			gc.UserLogin.Log.With().Str("component", "libgm").Logger(),
 			gc.Main.br.GetHTTPClientSettings(),
 		)
+		gc.Client.BrowserDetails = gc.Main.browserDetails
 		gc.Client.SetPingInterval(gc.Main.Config.PingInterval)
 		gc.Client.SetAlertTimeoutCount(gc.Main.Config.AlertTimeoutCount)
 		gc.Client.SetDataReceiveCheckInterval(gc.Main.Config.DataReceiveCheckInterval)
@@ -309,7 +354,9 @@ func (gc *GMClient) LogoutRemote(ctx context.Context) {
 		}
 	}
 	gc.Disconnect()
+	gc.cookieLock.Lock()
 	gc.Meta.Session = nil
+	gc.cookieLock.Unlock()
 	gc.Client = nil
 }
 

@@ -29,3 +29,24 @@ func TestListenErrorCode(t *testing.T) {
 		t.Error("no message for gm-stream-invalid")
 	}
 }
+
+func TestAuthRecoveryExhaustedCode(t *testing.T) {
+	cause := events.HTTPError{Action: "polling"}
+	cases := []struct {
+		err    error
+		google bool
+		want   status.BridgeStateErrorCode
+	}{
+		{fmt.Errorf("%w: %w", libgm.ErrAuthRecoveryExhausted, cause), true, GMNotLoggedInCanReauth},
+		{fmt.Errorf("%w: %w", libgm.ErrAuthRecoveryExhausted, libgm.ErrNoEmailInConfig), true, GMLoggedOutNoEmailInConfig},
+		{fmt.Errorf("%w: %w", libgm.ErrAuthRecoveryExhausted, cause), false, GMNotLoggedIn},
+	}
+	for i, c := range cases {
+		if !errors.Is(c.err, libgm.ErrAuthRecoveryExhausted) {
+			t.Fatalf("case %d: test error doesn't wrap ErrAuthRecoveryExhausted", i)
+		}
+		if got := authRecoveryExhaustedCode(c.err, c.google); got != c.want {
+			t.Errorf("case %d: %s, want %s", i, got, c.want)
+		}
+	}
+}

@@ -108,9 +108,9 @@ func TestRefreshInFlightDuringDisconnectChangesNothing(t *testing.T) {
 	if token := cli.AuthData.tachyonToken(); token != nil {
 		t.Errorf("token %q came back after the pairing was cleared", token)
 	}
-	cli.AuthData.lock.RLock()
+	cli.AuthData.CookiesLock.RLock()
 	psidts := cli.AuthData.Cookies["__Secure-1PSIDTS"]
-	cli.AuthData.lock.RUnlock()
+	cli.AuthData.CookiesLock.RUnlock()
 	if psidts != "old-psidts" {
 		t.Errorf("cookie changed to %q after disconnect", psidts)
 	}
@@ -195,9 +195,12 @@ func TestLongPollBacksOffOnMalformedStream(t *testing.T) {
 	})
 	cli, rec := newTestGoogleClient(t, fake)
 
-	go cli.doLongPoll(context.Background(), true, false, nil)
+	done := make(chan bool, 1)
+	go func() { done <- cli.doLongPoll(context.Background(), true, false, nil) }()
 	time.Sleep(200 * time.Millisecond)
 	cli.closeLongPolling()
+	// Wait for the loop to end, as it logs to the test.
+	<-done
 	// Backoff of 40, 60, 80ms...: a handful of polls, not thousands.
 	if polls := fake.count(util.ReceiveMessagesURLGoogle); polls > 6 {
 		t.Errorf("polled %d times in 200ms", polls)

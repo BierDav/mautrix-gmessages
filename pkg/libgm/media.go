@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/crypto"
@@ -263,13 +266,13 @@ func (c *Client) buildStartUploadPayload() (string, error) {
 	return protoDataEncoded, nil
 }
 
-func (c *Client) DownloadMedia(ctx context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+func (c *Client) DownloadMedia(ctx context.Context, mediaID string, key []byte) (io.ReadCloser, int64, error) {
 	if c == nil {
-		return nil, ErrClientIsNil
+		return nil, -1, ErrClientIsNil
 	}
 	cryptor, err := crypto.NewAESGCMHelper(key)
 	if err != nil {
-		return nil, err
+		return nil, -1, err
 	}
 	downloadMetadata := &gmproto.DownloadAttachmentRequest{
 		Info: &gmproto.AttachmentInfo{
@@ -285,29 +288,78 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaID string, key []byte) 
 	}
 	downloadMetadataBytes, err := proto.Marshal(downloadMetadata)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal download request: %w", err)
+		return nil, -1, fmt.Errorf("failed to marshal download request: %w", err)
 	}
 	downloadMetadataEncoded := base64.StdEncoding.EncodeToString(downloadMetadataBytes)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, util.UploadMediaURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to prepare request: %w", err)
+		return nil, -1, fmt.Errorf("failed to prepare request: %w", err)
 	}
 	util.BuildUploadHeaders(req, downloadMetadataEncoded)
+	start := time.Now()
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
+		return nil, -1, fmt.Errorf("failed to send request: %w", err)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		_ = res.Body.Close()
-		return nil, events.HTTPError{Action: "downloading media", Resp: res}
+		return nil, -1, events.HTTPError{Action: "downloading media", Resp: res}
 	}
-	return cryptor.DecryptStream(res.Body), nil
+	if res.ContentLength <= 0 {
+		return cryptor.DecryptStream(res.Body), -1, nil
+	}
+	capture := &headerCaptureReader{ReadCloser: res.Body}
+	stream := cryptor.DecryptStream(capture)
+	size, err := stream.DecryptedSize(res.ContentLength)
+	if err != nil {
+		_ = res.Body.Close()
+		if logEvt := zerolog.Ctx(ctx).Warn(); logEvt.Enabled() {
+			logEvt.
+				Err(err).
+				Int("status_code", res.StatusCode).
+				Str("proto", res.Proto).
+				Int64("content_length", res.ContentLength).
+				Int("bytes_read", capture.n).
+				Str("header_hex", hex.EncodeToString(capture.buf[:capture.n])).
+				Str("content_type", res.Header.Get("Content-Type")).
+				Str("content_encoding", res.Header.Get("Content-Encoding")).
+				Strs("transfer_encoding", res.TransferEncoding).
+				Str("content_range", res.Header.Get("Content-Range")).
+				Str("server", res.Header.Get("Server")).
+				Str("via", res.Header.Get("Via")).
+				Str("x_goog_upload_status", res.Header.Get("X-Goog-Upload-Status")).
+				Str("x_goog_hash", res.Header.Get("X-Goog-Hash")).
+				Str("x_goog_stored_content_length", res.Header.Get("X-Goog-Stored-Content-Length")).
+				Dur("elapsed", time.Since(start)).
+				Msg("Failed to read media header from Google Messages")
+		}
+		return nil, -1, fmt.Errorf("failed to read media header: %w", err)
+	}
+	return stream, size, nil
+}
+
+type headerCaptureReader struct {
+	io.ReadCloser
+	buf [3]byte
+	n   int
+}
+
+func (r *headerCaptureReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if r.n < len(r.buf) && n > 0 {
+		r.n += copy(r.buf[r.n:], p[:n])
+	}
+	return n, err
 }
 
 func (c *Client) DownloadAvatar(ctx context.Context, url string) ([]byte, error) {
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
+	return c.downloadPublicFile(ctx, url, "downloading avatar")
+}
+
+func (c *Client) downloadPublicFile(ctx context.Context, url, action string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -321,7 +373,7 @@ func (c *Client) DownloadAvatar(ctx context.Context, url string) ([]byte, error)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, events.HTTPError{Action: "downloading avatar", Resp: resp}
+		return nil, events.HTTPError{Action: action, Resp: resp}
 	}
 	return io.ReadAll(http.MaxBytesReader(nil, resp.Body, 5*1024*1024))
 }

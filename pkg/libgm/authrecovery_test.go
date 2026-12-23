@@ -366,9 +366,9 @@ func TestLongPollRecoversFromOne401(t *testing.T) {
 	if got := string(cli.AuthData.TachyonAuthToken); got != "new-token" {
 		t.Errorf("tachyon token %q, want the refreshed one", got)
 	}
-	cli.AuthData.lock.RLock()
+	cli.AuthData.CookiesLock.RLock()
 	psidts := cli.AuthData.Cookies["__Secure-1PSIDTS"]
-	cli.AuthData.lock.RUnlock()
+	cli.AuthData.CookiesLock.RUnlock()
 	if psidts != "new-psidts" {
 		t.Errorf("__Secure-1PSIDTS %q, want the rotated one", psidts)
 	}
