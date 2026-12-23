@@ -38,21 +38,9 @@ func (c *Client) RotateCookies(ctx context.Context) error {
 		return err
 	}
 	body := tryReadBody(resp.Body)
-	c.updateCookiesFromResponse(gen, resp)
+	c.updateCookies(gen, resp)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return events.HTTPError{Action: "rotating cookies", Resp: resp, Body: body}
 	}
 	return nil
-}
-
-// updateCookiesFromResponse merges the response's Set-Cookie headers into the auth data and, if a cookie
-// changed, sends a CookiesUpdated event so that the new cookies are persisted. gen is the session generation
-// the request was sent in: if the client was disconnected since, the cookies are ignored.
-func (c *Client) updateCookiesFromResponse(gen uint64, resp *http.Response) {
-	var changed []string
-	c.mutateAuthData(gen, func(ad *AuthData) { changed = ad.updateCookiesFromResponseLocked(resp) })
-	if len(changed) > 0 {
-		c.Logger.Debug().Strs("cookie_names", changed).Msg("Google updated session cookies")
-		c.triggerEvent(&events.CookiesUpdated{Names: changed})
-	}
 }

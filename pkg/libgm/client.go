@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exhttp"
+	"go.mau.fi/util/exsync"
+	"go.mau.fi/util/ptr"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/crypto"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
@@ -42,46 +45,57 @@ type AuthData struct {
 	// Unknown encryption key, not used for anything
 	WebEncryptionKey []byte `json:"web_encryption_key,omitempty"`
 
-	SessionID   uuid.UUID `json:"session_id,omitempty"`
-	DestRegID   uuid.UUID `json:"dest_reg_id,omitempty"`
-	DestPhoneID uint64    `json:"dest_phone_id,omitempty"`
-	PairingID   uuid.UUID `json:"pairing_id,omitempty"`
+	SessionID    uuid.UUID `json:"session_id,omitempty"`
+	DestRegID    uuid.UUID `json:"dest_reg_id,omitempty"`
+	DestPhoneID  uint64    `json:"dest_phone_id,omitempty"`
+	DestPairedAt time.Time `json:"dest_paired_at,omitzero"`
+	PairingID    uuid.UUID `json:"pairing_id,omitempty"`
 
 	Cookies map[string]string `json:"cookies,omitempty"`
-
-	// lock guards every field above once the auth data is in use by a client. Code that changes a field
-	// while a client may be running (token refreshes, cookie updates, clearing the pairing) holds it for
-	// writing, and serializing (MarshalJSON, which is how the bridge saves the login) holds it for reading,
-	// so a save never sees a half-updated session.
-	lock sync.RWMutex
+	// CookiesLock guards every field above, not only the cookies, once the auth data is in use by a client.
+	// Code that changes a field while a client may be running (token refreshes, cookie updates, clearing the
+	// pairing) holds it for writing, and MarshalJSON, which is how the bridge saves the login, holds it for
+	// reading, so a save never sees a half-updated session.
+	CookiesLock sync.RWMutex `json:"-"`
+	// Marshaled instead of Cookies while the live cookies include changes from rejected
+	// responses, so that unrelated saves only persist accepted changes.
+	lastAcceptedCookies map[string]string
 }
 
 type marshalableAuthData AuthData
 
 func (ad *AuthData) MarshalJSON() ([]byte, error) {
-	ad.lock.RLock()
-	defer ad.lock.RUnlock()
+	ad.CookiesLock.RLock()
+	defer ad.CookiesLock.RUnlock()
+	if ad.lastAcceptedCookies != nil {
+		return json.Marshal(struct {
+			*marshalableAuthData
+			Cookies map[string]string `json:"cookies,omitempty"`
+		}{(*marshalableAuthData)(ad), ad.lastAcceptedCookies})
+	}
 	return json.Marshal((*marshalableAuthData)(ad))
 }
 
 func (ad *AuthData) SetCookies(cookies map[string]string) {
-	ad.lock.Lock()
+	ad.CookiesLock.Lock()
 	ad.Cookies = cookies
-	ad.lock.Unlock()
+	ad.lastAcceptedCookies = nil
+	ad.CookiesLock.Unlock()
 }
 
 func (ad *AuthData) CopyForRepair() *AuthData {
 	newAD := NewAuthData()
-	ad.lock.RLock()
+	ad.CookiesLock.RLock()
 	newAD.Cookies = maps.Clone(ad.Cookies)
 	newAD.DestPhoneID = ad.DestPhoneID
-	ad.lock.RUnlock()
+	newAD.DestPairedAt = ad.DestPairedAt
+	ad.CookiesLock.RUnlock()
 	return newAD
 }
 
 func (ad *AuthData) ClearPairing() {
-	ad.lock.Lock()
-	defer ad.lock.Unlock()
+	ad.CookiesLock.Lock()
+	defer ad.CookiesLock.Unlock()
 	ad.Browser = nil
 	ad.Mobile = nil
 	ad.TachyonAuthToken = nil
@@ -91,25 +105,17 @@ func (ad *AuthData) ClearPairing() {
 	ad.PairingID = uuid.Nil
 }
 
-// HasPairing reports whether the auth data holds a complete pairing (a tachyon token, a pairing ID and the
-// paired phone), which a login with new cookies can reuse.
-func (ad *AuthData) HasPairing() bool {
-	ad.lock.RLock()
-	defer ad.lock.RUnlock()
-	return ad.TachyonAuthToken != nil && ad.PairingID != uuid.Nil && ad.Mobile != nil
-}
-
 // tachyonToken returns the current tachyon auth token.
 func (ad *AuthData) tachyonToken() []byte {
-	ad.lock.RLock()
-	defer ad.lock.RUnlock()
+	ad.CookiesLock.RLock()
+	defer ad.CookiesLock.RUnlock()
 	return ad.TachyonAuthToken
 }
 
 // devices returns the paired browser and phone.
 func (ad *AuthData) devices() (browser, mobile *gmproto.Device) {
-	ad.lock.RLock()
-	defer ad.lock.RUnlock()
+	ad.CookiesLock.RLock()
+	defer ad.CookiesLock.RUnlock()
 	return ad.Browser, ad.Mobile
 }
 
@@ -125,14 +131,14 @@ func (ad *AuthData) mobileDevice() *gmproto.Device {
 
 // tachyonState returns what a token refresh needs, read at once.
 func (ad *AuthData) tachyonState() (browser *gmproto.Device, token []byte, expiry time.Time) {
-	ad.lock.RLock()
-	defer ad.lock.RUnlock()
+	ad.CookiesLock.RLock()
+	defer ad.CookiesLock.RUnlock()
 	return ad.Browser, ad.TachyonAuthToken, ad.TachyonExpiry
 }
 
 func (ad *AuthData) AddCookiesToRequest(req *http.Request) {
-	ad.lock.RLock()
-	defer ad.lock.RUnlock()
+	ad.CookiesLock.RLock()
+	defer ad.CookiesLock.RUnlock()
 	if ad.Cookies == nil {
 		return
 	}
@@ -145,30 +151,65 @@ func (ad *AuthData) AddCookiesToRequest(req *http.Request) {
 	}
 }
 
-// UpdateCookiesFromResponse merges the cookies the response sets into the auth data and returns the names
-// of the cookies whose value changed. Cookies being deleted or set to an empty value are ignored, so that
-// a response can't take away a cookie the session needs.
-func (ad *AuthData) UpdateCookiesFromResponse(resp *http.Response) (changed []string) {
-	ad.lock.Lock()
-	defer ad.lock.Unlock()
-	return ad.updateCookiesFromResponseLocked(resp)
+var RequiredCookies = []string{"SID", "HSID", "OSID", "SSID", "APISID", "SAPISID"}
+
+type CookieUpdate struct {
+	Changed  bool
+	Rejected bool
 }
 
-func (ad *AuthData) updateCookiesFromResponseLocked(resp *http.Response) (changed []string) {
-	if ad.Cookies == nil {
-		return nil
+// updateCookiesFromResponse must be called with CookiesLock held (see Client.mutateAuthData).
+func (ad *AuthData) updateCookiesFromResponse(resp *http.Response) (update CookieUpdate) {
+	cookies := resp.Cookies()
+	if ad.Cookies == nil || len(cookies) == 0 {
+		return
 	}
 	now := time.Now()
-	for _, cookie := range resp.Cookies() {
-		if cookie.Value == "" || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && cookie.Expires.Before(now)) {
-			continue
+	stored := ad.Cookies
+	if ad.lastAcceptedCookies != nil {
+		stored = ad.lastAcceptedCookies
+	}
+	newStored := applyCookies(stored, cookies, now)
+	redirected := resp.Request != nil && resp.Request.Response != nil
+	if redirected || removedRequiredCookie(stored, newStored) {
+		if newLive := applyCookies(ad.Cookies, cookies, now); !maps.Equal(ad.Cookies, newLive) {
+			ad.lastAcceptedCookies = stored
+			ad.Cookies = newLive
+			update.Rejected = true
 		}
-		if ad.Cookies[cookie.Name] != cookie.Value {
-			ad.Cookies[cookie.Name] = cookie.Value
-			changed = append(changed, cookie.Name)
+		return
+	}
+	update.Changed = !maps.Equal(stored, newStored)
+	if ad.lastAcceptedCookies == nil {
+		ad.Cookies = newStored
+		return
+	}
+	ad.Cookies = applyCookies(ad.Cookies, cookies, now)
+	ad.lastAcceptedCookies = newStored
+	if maps.Equal(ad.Cookies, newStored) {
+		ad.lastAcceptedCookies = nil
+	}
+	return
+}
+
+func applyCookies(cookies map[string]string, changes []*http.Cookie, now time.Time) map[string]string {
+	cookies = maps.Clone(cookies)
+	for _, cookie := range changes {
+		if cookie.MaxAge < 0 || (cookie.MaxAge == 0 && !cookie.Expires.IsZero() && !cookie.Expires.After(now)) {
+			delete(cookies, cookie.Name)
+		} else {
+			cookies[cookie.Name] = cookie.Value
 		}
 	}
-	return changed
+	return cookies
+}
+
+func removedRequiredCookie(before, after map[string]string) bool {
+	return slices.ContainsFunc(RequiredCookies, func(name string) bool {
+		_, hadCookie := before[name]
+		_, hasCookie := after[name]
+		return hadCookie && !hasCookie
+	})
 }
 
 func (ad *AuthData) HasCookies() bool {
@@ -177,8 +218,8 @@ func (ad *AuthData) HasCookies() bool {
 	} else if !ad.IsGoogleAccount() {
 		return true
 	}
-	ad.lock.RLock()
-	defer ad.lock.RUnlock()
+	ad.CookiesLock.RLock()
+	defer ad.CookiesLock.RUnlock()
 	return ad.Cookies != nil
 }
 
@@ -246,10 +287,11 @@ type Client struct {
 	// sessionGen changes when the client is disconnected. Credentials that a request brings back (a refreshed
 	// token, new cookies) are only stored, and the events about them only sent, if the generation is still
 	// the one the request started in, so a request that was in flight when the session was logged out or
-	// invalidated can't bring the old credentials back. It's changed with AuthData.lock held.
+	// invalidated can't bring the old credentials back. It's changed with AuthData.CookiesLock held.
 	sessionGen atomic.Uint64
 
 	GaiaHackyDeviceSwitcher int
+	BrowserDetails          *gmproto.BrowserDetails
 
 	PairCallback atomic.Pointer[func(data *gmproto.PairedData)]
 
@@ -270,7 +312,12 @@ func NewAuthData() *AuthData {
 
 func NewClient(authData *AuthData, pk *PushKeys, logger zerolog.Logger, httpSettings exhttp.ClientSettings) *Client {
 	sessionHandler := &SessionHandler{
-		responseWaiters: make(map[string]chan<- *IncomingRPCMessage),
+		responseWaiters:   make(map[string]chan<- *IncomingRPCMessage),
+		getUpdatesWaiters: exsync.NewMap[context.Context, context.CancelCauseFunc](),
+		getUpdatesLock:    exsync.NewChanMutex(),
+	}
+	if httpSettings.ResponseHeaderTimeout < 30*time.Second {
+		httpSettings = httpSettings.WithResponseHeaderTimeout(30 * time.Second)
 	}
 	cli := &Client{
 		AuthData:       authData,
@@ -286,6 +333,8 @@ func NewClient(authData *AuthData, pk *PushKeys, logger zerolog.Logger, httpSett
 		pingInterval:             1 * time.Minute,
 		alertTimeoutCount:        4,
 		dataReceiveCheckInterval: DefaultBugleDefaultCheckInterval,
+
+		BrowserDetails: util.BrowserDetailsMessage,
 	}
 	sessionHandler.client = cli
 	return cli
@@ -295,7 +344,7 @@ func (c *Client) CurrentSessionID() string {
 	if c == nil {
 		return ""
 	}
-	return c.sessionHandler.sessionID
+	return ptr.Val(c.sessionHandler.sessionID.Load())
 }
 
 var ErrClientIsNil = errors.New("client is nil")
@@ -467,7 +516,10 @@ func (c *Client) postConnect() {
 	}()
 	bugleRes, err := c.IsBugleDefault(ctx)
 	close(doneChan)
-	if err != nil {
+	if errors.Is(err, ErrPhoneNotResponding) {
+		c.Logger.Warn().Err(err).Msg("Failed to check bugle default")
+		return
+	} else if err != nil {
 		c.Logger.Err(err).Msg("Failed to check bugle default")
 		return
 	}
@@ -532,16 +584,16 @@ func (c *Client) endSessionGen() {
 		c.sessionGen.Add(1)
 		return
 	}
-	c.AuthData.lock.Lock()
+	c.AuthData.CookiesLock.Lock()
 	c.sessionGen.Add(1)
-	c.AuthData.lock.Unlock()
+	c.AuthData.CookiesLock.Unlock()
 }
 
 // mutateAuthData calls fn with the auth data locked for writing, unless the client was disconnected after
 // gen was read. It returns whether fn was called.
 func (c *Client) mutateAuthData(gen uint64, fn func(ad *AuthData)) bool {
-	c.AuthData.lock.Lock()
-	defer c.AuthData.lock.Unlock()
+	c.AuthData.CookiesLock.Lock()
+	defer c.AuthData.CookiesLock.Unlock()
 	if c.sessionGen.Load() != gen {
 		return false
 	}
@@ -590,7 +642,7 @@ func (c *Client) fetchConfig(ctx context.Context) (*gmproto.Config, error) {
 	gen := c.sessionGen.Load()
 	resp, err := c.http.Do(req)
 	if resp != nil {
-		c.updateCookiesFromResponse(gen, resp)
+		c.updateCookies(gen, resp)
 	}
 	config, err := typedHTTPResponse[*gmproto.Config](resp, err)
 	if err != nil {

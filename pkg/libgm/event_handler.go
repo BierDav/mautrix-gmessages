@@ -53,6 +53,10 @@ var responseType = map[gmproto.ActionType]proto.Message{
 	gmproto.ActionType_GET_FULL_SIZE_IMAGE:        &gmproto.GetFullSizeImageResponse{},
 	gmproto.ActionType_PRE_FETCH_CONTACTS:         &gmproto.ListContactsResponse{},
 	gmproto.ActionType_FETCH_BLOCKED_CONTACTS:     &gmproto.ListContactsResponse{},
+
+	gmproto.ActionType_LEAVE_RCS_GROUP:                   &gmproto.LeaveRCSGroupResponse{},
+	gmproto.ActionType_ADD_PARTICIPANT_TO_RCS_GROUP:      &gmproto.AddParticipantToRCSGroupResponse{},
+	gmproto.ActionType_REMOVE_PARTICIPANT_FROM_RCS_GROUP: &gmproto.RemoveParticipantFromRCSGroupResponse{},
 }
 
 func GetResponseTypeMap() map[gmproto.ActionType]proto.Message {
@@ -248,23 +252,34 @@ func (c *Client) HandleRPCMsg(rawMsg *gmproto.IncomingRPCMessage) {
 	msg, err := c.decryptInternalMessage(rawMsg)
 	if err != nil {
 		browser, mobile := c.AuthData.devices()
-		c.Logger.Err(err).
-			Str("message_id", rawMsg.ResponseID).
-			Stringer("bugle_route", rawMsg.BugleRoute).
-			Stringer("message_type", rawMsg.MessageType).
-			Bool("google_account", c.AuthData.IsGoogleAccount()).
-			Bool("mobile_matches", rawMsg.GetMobile().GetSourceID() == mobile.GetSourceID()).
-			Bool("browser_matches", rawMsg.GetBrowser().GetSourceID() == browser.GetSourceID()).
-			Msg("Failed to decode incoming RPC message")
-		c.sessionHandler.queueMessageAck(rawMsg.ResponseID)
+		var fatal bool
 		if errors.Is(err, crypto.ErrHMACMismatch) {
 			if c.skipCount > 0 {
 				c.skipCount--
 			} else if rawMsg.GetBrowser().GetSourceID() == browser.GetSourceID() &&
 				rawMsg.GetMobile().GetSourceID() == mobile.GetSourceID() &&
 				c.hmacFailures.Add(1) == hmacFailureLimit {
-				c.triggerEvent(&events.ListenFatalError{Error: fmt.Errorf("%w: %d data events in a row failed to decrypt", ErrPairingKeysRejected, hmacFailureLimit)})
+				fatal = true
 			}
+		}
+		evt := c.Logger.Err(err).
+			Str("message_id", rawMsg.ResponseID).
+			Stringer("bugle_route", rawMsg.BugleRoute).
+			Stringer("message_type", rawMsg.MessageType).
+			Bool("google_account", c.AuthData.IsGoogleAccount()).
+			Bool("mobile_matches", rawMsg.GetMobile().GetSourceID() == mobile.GetSourceID()).
+			Bool("browser_matches", rawMsg.GetBrowser().GetSourceID() == browser.GetSourceID()).
+			Str("timestamp", rawMsg.GetTimestamp()).
+			Uint64("start_execute", rawMsg.GetStartExecute()).
+			Int("skip_count", c.skipCount).
+			Int32("hmac_failures", c.hmacFailures.Load())
+		if !c.AuthData.DestPairedAt.IsZero() {
+			evt = evt.Time("dest_paired_at", c.AuthData.DestPairedAt)
+		}
+		evt.Msg("Failed to decode incoming RPC message")
+		c.sessionHandler.queueMessageAck(rawMsg.ResponseID)
+		if fatal {
+			c.triggerEvent(&events.ListenFatalError{Error: fmt.Errorf("%w: %d data events in a row failed to decrypt", ErrPairingKeysRejected, hmacFailureLimit)})
 		}
 		return
 	}

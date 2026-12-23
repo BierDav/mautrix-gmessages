@@ -40,13 +40,14 @@ type Config struct {
 	DisplaynameTemplate      string           `yaml:"displayname_template"`
 	DeviceMeta               DeviceMetaConfig `yaml:"device_meta"`
 	AggressiveReconnect      bool             `yaml:"aggressive_reconnect"`
-	AutoReactivate           bool             `yaml:"auto_reactivate"`
 	InitialChatSyncCount     int              `yaml:"initial_chat_sync_count"`
+	InitialArchiveSyncCount  int              `yaml:"initial_archive_sync_count"`
 	DeterministicIDPrefix    bool             `yaml:"deterministic_id_prefix"`
 	PingInterval             time.Duration    `yaml:"ping_interval"`
 	AlertTimeoutCount        int              `yaml:"alert_timeout_count"`
 	DataReceiveCheckInterval time.Duration    `yaml:"data_receive_check_interval"`
 	HackyStallDetect         bool             `yaml:"hacky_stall_detect"`
+	RequireBotGuard          bool             `yaml:"require_botguard"`
 
 	BridgeTombstones TombstoneMode    `yaml:"bridge_tombstones"`
 	SIMInTopic       bool             `yaml:"sim_in_topic"`
@@ -125,12 +126,13 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str, "device_meta", "browser")
 	helper.Copy(up.Str, "device_meta", "type")
 	helper.Copy(up.Bool, "aggressive_reconnect")
-	helper.Copy(up.Bool, "auto_reactivate")
 	helper.Copy(up.Int, "initial_chat_sync_count")
+	helper.Copy(up.Int, "initial_archive_sync_count")
 	helper.Copy(up.Str|up.Int, "ping_interval")
 	helper.Copy(up.Int, "alert_timeout_count")
 	helper.Copy(up.Str|up.Int, "data_receive_check_interval")
 	helper.Copy(up.Bool, "hacky_stall_detect")
+	helper.Copy(up.Bool, "require_botguard")
 	helper.Copy(up.Str, "bridge_tombstones")
 	helper.Copy(up.Bool, "sim_in_topic")
 	helper.Copy(up.Bool, "split_dms_by_sim")

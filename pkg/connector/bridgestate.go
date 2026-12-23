@@ -25,6 +25,7 @@ import (
 )
 
 const PhoneNotRespondingMessage = "Your Google Messages app is not responding. Open the Google Messages app on your phone, ensure messages send, and battery optimization is off. If needed, remove and re-add the connection."
+const PhoneRejectedRelinkMessage = "Google Messages on your phone rejected the request, please re-link the connection"
 const NoSIMMessage = "Google Messages on your phone isn't reporting a SIM card. If you moved your SIM to another phone, re-link the connection from that phone."
 const NotDefaultSMSAppMessage = "Google Messages isn't set as the default SMS app on your phone, which can stop SMS and MMS from sending. Set Google Messages as the default SMS app, then try again."
 const MMSTooLargeMessage = "This MMS didn't send. The attachment is probably too large for your carrier's MMS limit, so try a smaller file or send a link instead."
@@ -72,7 +73,7 @@ func init() {
 		GMUnpaired:                  "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMUnpaired404:               "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMUnpairedKeysRejected:      "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
-		GMUnpairedOtherPhone:        "Unpaired from Google Messages. Google Messages is also set up on another phone with this Google account, which can disconnect this one every day. Sign out of Google Messages on the other phone, then re-link the connection.",
+		GMUnpairedOtherPhone:        "Unpaired from Google Messages. Google Messages is also set up on another phone with this Google account, which can disconnect this one every day. Open Google Messages on this phone, tap your profile picture > Device pairing > Pair with this phone again (or sign out of Google Messages on the other phone), then re-link the connection.",
 		GMLoggedOut401:              "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
 		GMLoggedOutWorkspaceSession: "Google signed this account out. If it's a Google Workspace account, Google signs it out of Google on the web every 14 days by default; on some Workspace plans the admin can change this in Google session control. Sign in again to reconnect.",
 		GMLoggedOutInvalidCreds:     "Unpaired from Google Messages, please re-link the connection to continue using SMS/RCS",
@@ -131,7 +132,7 @@ func (gc *GMClient) FillBridgeState(state status.BridgeState) status.BridgeState
 			state.Info["go_error"] = gc.longPollingError.Error()
 		}
 		if gc.browserInactiveType != "" {
-			if gc.Main.Config.AggressiveReconnect || (gc.Main.Config.AutoReactivate && !gc.reactivate.hasGivenUp()) {
+			if gc.Main.Config.AggressiveReconnect {
 				state.StateEvent = status.StateTransientDisconnect
 			} else {
 				state.StateEvent = status.StateBadCredentials
