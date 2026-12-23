@@ -34,6 +34,9 @@ permissions:
 
 env:
   GOTOOLCHAIN: local
+  # Like upstream's go.yml: Go 1.26 has encoding/json/v2 only with this. (The image is built with Go 1.27, which
+  # always has it.)
+  GOEXPERIMENT: jsonv2
   UPSTREAM_URL: https://github.com/mautrix/gmessages.git
 
 jobs:
