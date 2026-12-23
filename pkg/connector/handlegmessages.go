@@ -144,10 +144,8 @@ func (gc *GMClient) handleGMEvent(rawEvt any) {
 			gc.invalidateSession(ctx, state, true, false)
 		}()
 		//go gc.sendMarkdownBridgeAlert(ctx, true, "Unpaired from Google Messages. Log in again to continue using the bridge.")
-	case *events.AuthTokenRefreshed:
-		go gc.saveSessionNow(ctx, "auth token refreshed")
-	case *events.CookiesUpdated:
-		gc.scheduleSessionSave("cookies updated")
+	case *events.AuthTokenRefreshed, *events.CookiesUpdated:
+		go gc.saveCookies(ctx)
 	case *gmproto.Conversation:
 		gc.chatInfoCache.Set(evt.ConversationID, evt)
 		if gc.noDataReceivedRecently {
@@ -473,9 +471,7 @@ func (gc *GMClient) handleUserAlert(ctx context.Context, v *gmproto.UserAlertEve
 		return
 	}
 	if becameInactive {
-		if gc.Main.Config.AutoReactivate {
-			gc.scheduleReactivate()
-		} else if gc.Main.Config.AggressiveReconnect {
+		if gc.Main.Config.AggressiveReconnect {
 			go gc.aggressiveSetActive(int(gc.aggressiveSetActiveStreak.Load()))
 		} /* else {
 			go gc.sendMarkdownBridgeAlert(ctx, true, "Google Messages was opened in another browser. Use `set-active` to reconnect the bridge.")
@@ -491,7 +487,11 @@ const (
 
 func (gc *GMClient) aggressiveSetActive(takeoverStreak int) {
 	gen := gc.aggressiveSetActiveGen.Add(1)
-	sleepTimes := []time.Duration{5 * time.Second, 10 * time.Second, 30 * time.Second}
+	// Failed attempts go on for half an hour: nothing else would reactivate the bridge for hours.
+	sleepTimes := []time.Duration{
+		5 * time.Second, 10 * time.Second, 30 * time.Second,
+		1 * time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute,
+	}
 	if takeoverStreak > 0 {
 		sleepTimes[0] = min(sleepTimes[0]<<min(takeoverStreak, 10), maxAggressiveSetActiveBackoff)
 		gc.UserLogin.Log.Warn().

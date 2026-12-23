@@ -17,11 +17,13 @@
 package connector
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/commands"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 )
 
 var cmdSIM = &commands.FullHandler{
@@ -149,4 +151,49 @@ func capitalize(s string) string {
 		return s
 	}
 	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+var cmdSetActive = &commands.FullHandler{
+	Func: fnSetActive,
+	Name: "set-active",
+	Help: commands.HelpMeta{
+		Section:     commands.HelpSectionAuth,
+		Description: "Make the bridge the active Google Messages web session again, e.g. after Messages was opened in another browser.",
+		Args:        "[_login ID_]",
+	},
+	RequiresLogin: true,
+	NetworkAPI:    commands.NetworkAPIImplements[*GMClient],
+}
+
+func fnSetActive(ce *commands.Event) {
+	login := ce.User.GetDefaultLogin()
+	if len(ce.Args) > 0 {
+		login = ce.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(strings.TrimSpace(ce.Args[0])))
+		if login == nil || login.UserMXID != ce.User.MXID {
+			ce.Reply("Login `%s` not found", ce.Args[0])
+			return
+		}
+	}
+	gc, ok := login.Client.(*GMClient)
+	if !ok || gc.Client == nil {
+		ce.Reply("You're not logged in to Google Messages")
+		return
+	}
+	ctx := ce.Log.WithContext(ce.Ctx)
+	if !gc.Client.IsConnected() {
+		if !gc.IsLoggedIn() {
+			ce.Reply("You're not logged in to Google Messages, log in again to reconnect")
+			return
+		}
+		// Connecting sets the session active once the connection is up.
+		gc.Disconnect()
+		gc.Connect(context.WithoutCancel(ctx))
+		ce.Reply("Reconnecting to Google Messages and making the bridge the active session")
+		return
+	}
+	if err := gc.Client.SetActiveSession(ctx); err != nil {
+		ce.Reply("Failed to make the bridge the active session: %v", err)
+		return
+	}
+	ce.Reply("Asked Google Messages to make the bridge the active session again")
 }
