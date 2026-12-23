@@ -132,7 +132,7 @@ func (gc *GMClient) FillBridgeState(state status.BridgeState) status.BridgeState
 			state.Info["go_error"] = gc.longPollingError.Error()
 		}
 		if gc.browserInactiveType != "" {
-			if gc.Main.Config.AggressiveReconnect || (gc.Main.Config.AutoReactivate && !gc.reactivate.hasGivenUp()) {
+			if gc.Main.Config.AggressiveReconnect {
 				state.StateEvent = status.StateTransientDisconnect
 			} else {
 				state.StateEvent = status.StateBadCredentials

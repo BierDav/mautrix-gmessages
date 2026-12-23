@@ -113,7 +113,7 @@ func (c *Client) makeProtobufHTTPRequestFull(ctx context.Context, params protobu
 func (c *Client) updateCookies(gen uint64, resp *http.Response) {
 	var update CookieUpdate
 	c.mutateAuthData(gen, func(ad *AuthData) {
-		update = ad.updateCookiesFromResponseLocked(resp)
+		update = ad.updateCookiesFromResponse(resp)
 		if update.Rejected {
 			// Don't send rejected changes either: the auth recovery decides whether the session is gone, and it
 			// can only find out with the cookies the session needs.

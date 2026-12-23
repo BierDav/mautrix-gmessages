@@ -97,9 +97,6 @@ type GMClient struct {
 	aggressiveSetActiveStreak atomic.Int32
 	aggressiveSetActiveGen    atomic.Uint64
 
-	sessionSave sessionSaver
-	reactivate  reactivator
-
 	// portalSIMLock guards the SIM fields of portal metadata (see portalSIMState).
 	portalSIMLock sync.Mutex
 	// simRefreshLock guards the state of the room SIM refresh (see onSIMsChanged).
@@ -200,7 +197,6 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 }
 
 func (gc *GMClient) Connect(ctx context.Context) {
-	gc.sessionSave.start()
 	gc.resetPushStream()
 	gc.pushThrottled.Store(false)
 	gc.pushThrottleStarted = time.Time{}
@@ -301,8 +297,6 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 }
 
 func (gc *GMClient) Disconnect() {
-	gc.stopSessionSave()
-	gc.reactivate.stop()
 	gc.stopSIMRefresh()
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true

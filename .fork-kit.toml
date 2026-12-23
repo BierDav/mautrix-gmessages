@@ -22,53 +22,50 @@ ignore = [
 
 [[patch]]
 id = "auth-recovery"
-summary = "A 401 on long polling or a request is retried after refreshing the credentials (cookie rotation, tachyon token, config probe); the session is declared logged out only after the refresh is rejected repeatedly over a bounded window"
+summary = "A 401 on long polling or a request is retried after refreshing the credentials (cookie rotation, tachyon token, config probe); the session is declared logged out only after the refresh is rejected repeatedly over a bounded window. Cookie changes from rejected responses are never sent, and a request from before a disconnect can't bring old credentials back"
 paths = [
   "pkg/libgm/authrecovery.go",
   "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/authreset_test.go",
+  "pkg/libgm/authsession_test.go",
+  "pkg/libgm/invalidstream_test.go",
   "pkg/libgm/cookies.go",
+  "pkg/libgm/cookies_test.go",
   "pkg/libgm/client.go",
+  "pkg/libgm/event_handler.go",
   "pkg/libgm/http.go",
   "pkg/libgm/longpoll.go",
+  "pkg/libgm/media.go",
+  "pkg/libgm/pair.go",
+  "pkg/libgm/pair_google.go",
   "pkg/libgm/session_handler.go",
   "pkg/libgm/util/paths.go",
   "pkg/connector/bridgestate.go",
+  "pkg/connector/bridgestate_test.go",
   "pkg/connector/client.go",
   "pkg/connector/handlegmessages.go",
 ]
-tests = ["pkg/libgm/authrecovery_test.go"]
-upstream = "none"
-
-[[patch]]
-id = "persist-cookies"
-summary = "Cookies Google changes on any response are merged (deletions ignored) and saved to the login within seconds and on disconnect, so a restart never resumes with stale cookies"
-paths = [
-  "pkg/libgm/client.go",
-  "pkg/libgm/cookies.go",
+tests = [
+  "pkg/libgm/authrecovery_test.go",
+  "pkg/libgm/authreset_test.go",
+  "pkg/libgm/authsession_test.go",
   "pkg/libgm/cookies_test.go",
-  "pkg/libgm/events/cookies.go",
-  "pkg/connector/sessionsave.go",
-  "pkg/connector/client.go",
-  "pkg/connector/handlegmessages.go",
-  "pkg/connector/login.go",
+  "pkg/libgm/invalidstream_test.go",
+  "pkg/connector/bridgestate_test.go",
 ]
-tests = ["pkg/libgm/cookies_test.go"]
 upstream = "none"
 
 [[patch]]
-id = "reactivation"
-summary = "set-active command and network.auto_reactivate (default true): take the web session back after Messages was opened elsewhere, with doubling backoff and a stop after 8 takeovers in a row so two bridges can't ping-pong"
+id = "set-active"
+summary = "set-active command: make the bridge the active web session again. Upstream's messages and config name the command, but it doesn't exist there since the move to bridgev2 (taking the session back automatically is upstream's aggressive_reconnect; here it makes 8 attempts instead of 3 when the request fails)"
 paths = [
-  "pkg/connector/reactivate.go",
-  "pkg/connector/reactivate_test.go",
+  "pkg/connector/commands.go",
+  "pkg/connector/setactive_test.go",
   "pkg/connector/bridgestate.go",
-  "pkg/connector/client.go",
-  "pkg/connector/config.go",
   "pkg/connector/connector.go",
-  "pkg/connector/example-config.yaml",
   "pkg/connector/handlegmessages.go",
 ]
-tests = ["pkg/connector/reactivate_test.go"]
+tests = ["pkg/connector/setactive_test.go"]
 upstream = "none"
 
 [[patch]]
@@ -93,12 +90,13 @@ paths = [
   "pkg/connector/simselect.go",
   "pkg/connector/simselect_test.go",
   "pkg/connector/sim.go",
+  "pkg/connector/sim_test.go",
   "pkg/connector/commands.go",
   "pkg/connector/dbmeta.go",
   "pkg/connector/client.go",
   "pkg/connector/chatinfo.go",
   "pkg/connector/chatsync.go",
-  "pkg/connector/chatsync_test.go",
+  "pkg/connector/splitdms_test.go",
   "pkg/connector/connector.go",
   "pkg/connector/handlematrix.go",
   "pkg/connector/handlegmessages.go",
@@ -107,7 +105,7 @@ paths = [
   "pkg/connector/example-config.yaml",
   "docs/sims-and-phone-agent.md",
 ]
-tests = ["pkg/connector/simselect_test.go", "pkg/connector/chatsync_test.go"]
+tests = ["pkg/connector/simselect_test.go", "pkg/connector/sim_test.go", "pkg/connector/splitdms_test.go"]
 upstream = "none"
 
 [[patch]]
@@ -117,6 +115,8 @@ paths = [
   "pkg/phoneagent/**",
   "pkg/connector/phoneagent.go",
   "pkg/connector/phoneagent_test.go",
+  "pkg/connector/recover.go",
+  "pkg/connector/recover_test.go",
   "pkg/connector/bridgestate.go",
   "pkg/connector/backfill.go",
   "pkg/connector/client.go",
@@ -126,5 +126,5 @@ paths = [
   "pkg/connector/example-config.yaml",
   "docs/sims-and-phone-agent.md",
 ]
-tests = ["pkg/phoneagent/phoneagent_test.go", "pkg/phoneagent/agent_test.go", "pkg/connector/phoneagent_test.go"]
+tests = ["pkg/phoneagent/phoneagent_test.go", "pkg/phoneagent/agent_test.go", "pkg/connector/phoneagent_test.go", "pkg/connector/recover_test.go"]
 upstream = "none"
