@@ -25,6 +25,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/connector/gmdb"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
+	"go.mau.fi/mautrix-gmessages/pkg/phoneagent"
 )
 
 type GMConnector struct {
@@ -34,6 +35,8 @@ type GMConnector struct {
 
 	browserDetails *gmproto.BrowserDetails
 	directMedia    bool
+
+	phoneAgent *phoneagent.Agent
 }
 
 var _ bridgev2.NetworkConnector = (*GMConnector)(nil)
@@ -42,6 +45,7 @@ func (gc *GMConnector) Init(bridge *bridgev2.Bridge) {
 	initCapsOnce.Do(initCaps)
 	gc.DB = gmdb.New(bridge.ID, bridge.DB.Database, bridge.Log.With().Str("db_section", "gmessages").Logger())
 	gc.br = bridge
+	gc.registerCommands()
 
 	gc.browserDetails = &gmproto.BrowserDetails{
 		UserAgent:   util.UserAgent,
@@ -71,6 +75,7 @@ func (gc *GMConnector) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to revert stable ID migration: %w", err)
 	}
+	gc.startPhoneAgent()
 	return nil
 }
 

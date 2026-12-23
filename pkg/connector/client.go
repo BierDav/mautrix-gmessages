@@ -87,6 +87,7 @@ type GMClient struct {
 	phoneHasNoSIM            atomic.Bool
 	stallRecoveryRunning     atomic.Bool
 	phoneCheckRunning        atomic.Bool
+	simRefreshedOnce         atomic.Bool
 	lastConversationList     atomic.Int64
 	pushStreamGen            atomic.Uint64
 	pushStreamStart          atomic.Int64
@@ -96,6 +97,21 @@ type GMClient struct {
 	aggressiveSetActiveStreak atomic.Int32
 	aggressiveSetActiveGen    atomic.Uint64
 
+	sessionSave sessionSaver
+	reactivate  reactivator
+
+	// portalSIMLock guards the SIM fields of portal metadata (see portalSIMState).
+	portalSIMLock sync.Mutex
+	// simRefreshLock guards the state of the room SIM refresh (see onSIMsChanged).
+	simRefreshLock    sync.Mutex
+	simRefreshPending bool
+	simRefreshRunning bool
+	simRefreshCtx     context.Context
+	simRefreshCancel  context.CancelFunc
+	// simRefreshFunc replaces refreshAllPortalSIMs in tests.
+	simRefreshFunc func(ctx context.Context)
+
+	simMismatchNoticed   *exsync.Set[string]
 	chatInfoCache        *exsync.Map[string, *gmproto.Conversation]
 	chatInfoFetchFailed  *exsync.Map[string, time.Time]
 	chatInfoErrors       *exsync.Map[string, chatInfoError]
@@ -150,6 +166,7 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 		pendingMediaReqs:    exsync.NewSet[fullMediaRequestKey](),
 		conversationMeta:    make(map[string]*conversationMeta),
 		chatInfoCache:       exsync.NewMap[string, *gmproto.Conversation](),
+		simMismatchNoticed:  exsync.NewSet[string](),
 		chatInfoFetchFailed: exsync.NewMap[string, time.Time](),
 		chatInfoErrors:      exsync.NewMap[string, chatInfoError](),
 		pendingSends:        make(map[networkid.TransactionID]pendingSend),
@@ -183,6 +200,7 @@ func (gc *GMConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLo
 }
 
 func (gc *GMClient) Connect(ctx context.Context) {
+	gc.sessionSave.start()
 	gc.resetPushStream()
 	gc.pushThrottled.Store(false)
 	gc.pushThrottleStarted = time.Time{}
@@ -237,15 +255,12 @@ func (gc *GMClient) Connect(ctx context.Context) {
 		})
 		return*/
 	} else if gc.Meta.Session.IsGoogleAccount() && gc.Client.Config.GetDeviceInfo().GetEmail() == "" {
-		zerolog.Ctx(ctx).Error().Msg("No email in config, invalidating session")
-		go gc.invalidateSession(ctx, status.BridgeState{
-			StateEvent: status.StateBadCredentials,
-			Error:      GMLoggedOutNoEmailInConfig,
-			UserAction: status.UserActionRelogin,
-		}, false, true)
-		return
+		// Don't drop the cookies over one config response: ConnectWithAuthRecovery confirms the session with
+		// the bounded auth recovery first, and the session is invalidated (GMLoggedOutNoEmailInConfig) only
+		// if the email doesn't come back.
+		zerolog.Ctx(ctx).Warn().Msg("No email in config, confirming the session before invalidating it")
 	}
-	err = gc.Client.Connect(ctx)
+	err = gc.Client.ConnectWithAuthRecovery(ctx)
 	if err != nil && !gc.invalidateSessionIfCredentialError(ctx, err) {
 		gc.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateUnknownError,
@@ -286,6 +301,9 @@ func (gc *GMClient) deleteEmptyIDPortal(ctx context.Context) {
 }
 
 func (gc *GMClient) Disconnect() {
+	gc.stopSessionSave()
+	gc.reactivate.stop()
+	gc.stopSIMRefresh()
 	gc.longPollingError = errors.New("not connected")
 	gc.PhoneResponding = true
 	gc.batteryLow = false
@@ -354,5 +372,5 @@ func (gc *GMClient) IsThisUser(ctx context.Context, userID networkid.UserID) boo
 }
 
 func (gc *GMClient) GetSIM(portal *bridgev2.Portal) *gmproto.SIMCard {
-	return gc.Meta.GetSIM(portal.Metadata.(*PortalMetadata).OutgoingID)
+	return gc.selectPortalSIM(portal.Metadata.(*PortalMetadata)).Card()
 }

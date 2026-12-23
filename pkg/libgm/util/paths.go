@@ -32,3 +32,6 @@ const RegisterRefreshURL = registrationBaseURL + "/RegisterRefresh"
 const ConfigURL = "https://messages.google.com/web/config"
 
 const ListStickerPacksURL = "https://sticker-pa.googleapis.com/$rpc/google.internal.expression.sticker.v1.StickerService/ListStickerPacks"
+
+// RotateCookiesURL is where Google's web pages refresh the short-lived __Secure-*PSIDTS session cookies.
+const RotateCookiesURL = "https://accounts.google.com/RotateCookies"

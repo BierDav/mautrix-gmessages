@@ -83,11 +83,12 @@ func (c *Client) makeProtobufHTTPRequestFull(ctx context.Context, params protobu
 			}
 		}
 		c.AuthData.AddCookiesToRequest(req)
+		gen := c.sessionGen.Load()
 		res, reqErr := client.Do(req)
 		if reqErr != nil {
 			return res, reqErr
 		}
-		c.updateCookies(res)
+		c.updateCookies(gen, res)
 		if params.LongPoll || res.StatusCode < 500 || attempt >= ServerErrorMaxAttempts {
 			return res, nil
 		}
@@ -107,12 +108,22 @@ func (c *Client) makeProtobufHTTPRequestFull(ctx context.Context, params protobu
 	}
 }
 
-func (c *Client) updateCookies(resp *http.Response) {
-	update := c.AuthData.UpdateCookiesFromResponse(resp)
+// updateCookies merges the response's Set-Cookie headers into the auth data. gen is the session generation the
+// request was sent in: if the client was disconnected since, the cookies are ignored.
+func (c *Client) updateCookies(gen uint64, resp *http.Response) {
+	var update CookieUpdate
+	c.mutateAuthData(gen, func(ad *AuthData) {
+		update = ad.updateCookiesFromResponseLocked(resp)
+		if update.Rejected {
+			// Don't send rejected changes either: the auth recovery decides whether the session is gone, and it
+			// can only find out with the cookies the session needs.
+			ad.Cookies, ad.lastAcceptedCookies = ad.lastAcceptedCookies, nil
+		}
+	})
 	if update.Rejected {
 		c.Logger.Debug().
 			Int("status_code", resp.StatusCode).
-			Msg("Not saving cookie changes from a redirected response or one that removed required cookies")
+			Msg("Ignoring cookie changes from a redirected response or one that removed required cookies")
 	} else if update.Changed {
 		c.triggerEvent(&events.CookiesUpdated{})
 	}
